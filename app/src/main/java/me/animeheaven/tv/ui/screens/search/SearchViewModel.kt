@@ -19,6 +19,7 @@ import me.animeheaven.tv.data.cache.AnimePreloader
 import me.animeheaven.tv.data.model.AnimeCard
 import me.animeheaven.tv.data.model.FastSearchItem
 import me.animeheaven.tv.data.model.KeyboardMode
+import me.animeheaven.tv.data.network.NetworkPolicy
 import me.animeheaven.tv.data.repository.AnimeHeavenRepository
 import me.animeheaven.tv.data.runCatchingCancellable
 
@@ -56,7 +57,8 @@ class SearchViewModel(
     private val gateway: SearchGateway,
     initialKeyboardMode: KeyboardMode = KeyboardMode.QWERTY,
     debounceMillis: Long = 160L,
-    private val preloader: AnimePreloader? = null
+    private val preloader: AnimePreloader? = null,
+    private val networkPolicy: NetworkPolicy? = null
 ) : ViewModel() {
 
     private val _uiState = MutableStateFlow(
@@ -66,6 +68,7 @@ class SearchViewModel(
 
     private var activeSearchJob: Job? = null
     private var queryRevision = 0L
+    private var lastSearchWasFull: Boolean = false
     private val typedQueryEvents = MutableSharedFlow<Pair<Long, String>>(
         replay = 1, onBufferOverflow = BufferOverflow.DROP_OLDEST
     )
@@ -75,6 +78,18 @@ class SearchViewModel(
             gateway.observeRecentSearches().collect { recent ->
                 _uiState.update { it.copy(recentSearches = recent) }
                 preloader?.preloadSearchEcosystem(recent)
+            }
+        }
+
+        networkPolicy?.let { policy ->
+            viewModelScope.launch {
+                policy.transitions.collect { transition ->
+                    if (transition.snapshot.isOnline && (transition.cameOnline || transition.routeChanged) &&
+                        _uiState.value.errorMessage != null
+                    ) {
+                        retryLastSearch()
+                    }
+                }
             }
         }
 
@@ -157,6 +172,7 @@ class SearchViewModel(
     fun submitFullSearch() {
         val trimmed = _uiState.value.query.trim()
         if (trimmed.isEmpty()) return
+        lastSearchWasFull = true
         queryRevision++
 
         activeSearchJob?.cancel()
@@ -192,7 +208,20 @@ class SearchViewModel(
         }
     }
 
+    fun retryLastSearch() {
+        val trimmed = _uiState.value.query.trim()
+        if (trimmed.isEmpty()) return
+        if (lastSearchWasFull || _uiState.value.isFullSearchMode) {
+            submitFullSearch()
+        } else if (trimmed.length >= 2) {
+            runFastSearch(trimmed)
+        } else {
+            submitFullSearch()
+        }
+    }
+
     private fun runFastSearch(trimmedQuery: String) {
+        lastSearchWasFull = false
         activeSearchJob?.cancel()
         activeSearchJob = viewModelScope.launch {
             _uiState.update { it.copy(isLoading = true, errorMessage = null) }

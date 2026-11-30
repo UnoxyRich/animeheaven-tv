@@ -20,6 +20,7 @@ import me.animeheaven.tv.data.model.AnimeCard
 import me.animeheaven.tv.data.model.ContinueWatchingItem
 import me.animeheaven.tv.data.model.FeedViewMode
 import me.animeheaven.tv.data.model.HomeFeed
+import me.animeheaven.tv.data.network.NetworkPolicy
 import me.animeheaven.tv.data.repository.AnimeHeavenRepository
 import me.animeheaven.tv.data.repository.CachedResource
 
@@ -45,7 +46,8 @@ private data class HomeFeedState(
 class HomeViewModel(
     private val repository: AnimeHeavenRepository,
     private val settingsStore: AppSettingsStore,
-    private val preloader: AnimePreloader? = null
+    private val preloader: AnimePreloader? = null,
+    private val networkPolicy: NetworkPolicy? = null
 ) : ViewModel() {
 
     private val initialFeed = repository.peekCachedHomeFeed()
@@ -92,6 +94,18 @@ class HomeViewModel(
     init {
         viewModelScope.launch {
             settingsStore.settings.map { it.defaultViewMode }.distinctUntilChanged().collect(::setViewMode)
+        }
+        networkPolicy?.let { policy ->
+            viewModelScope.launch {
+                policy.transitions.collect { transition ->
+                    if (transition.snapshot.isOnline && (transition.cameOnline || transition.routeChanged)) {
+                        val cur = feedState.value
+                        if (cur.errorMessage != null || cur.feed == null) {
+                            loadHome(forceRefresh = true)
+                        }
+                    }
+                }
+            }
         }
         loadHome(forceRefresh = false)
     }

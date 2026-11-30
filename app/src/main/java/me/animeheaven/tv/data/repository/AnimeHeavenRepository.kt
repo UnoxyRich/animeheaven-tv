@@ -78,7 +78,8 @@ class RequestCoalescer<V>(
 class AnimeHeavenRepository(
     private val client: AnimeHeavenClient,
     private val database: AppDatabase,
-    private val snapshotDir: File? = null
+    private val snapshotDir: File? = null,
+    private val networkGenerationProvider: () -> Long = { 0L }
 ) {
     private val bookmarkDao = database.bookmarkDao()
     private val watchProgressDao = database.watchProgressDao()
@@ -595,6 +596,18 @@ class AnimeHeavenRepository(
         }
     }
 
+    /**
+     * Marks all in-memory gate streams stale on a network/VPN route change while preserving
+     * cached streams for 0ms warm-start fallback whenever local disk video chunks already exist.
+     */
+    fun onNetworkRouteChanged() {
+        invalidateAllGateStreamsMemory()
+    }
+
+    fun invalidateAllGateStreamsMemory() {
+        cachedStreams.mapValuesInPlace { _, entry -> entry.copy(fetchedAt = 0L) }
+    }
+
     suspend fun getWebCacheBytes(): Long = withContext(Dispatchers.IO) {
         webCacheDao.totalPayloadBytes()
     }
@@ -700,8 +713,10 @@ class AnimeHeavenRepository(
         }
 
         val generation = cacheGeneration
+        val netGen = networkGenerationProvider()
+        val forceTag = if (forceRefresh && cacheKey.startsWith("gate:")) ":force" else ""
         runCatchingCancellable {
-            val html = requestCoalescer.getOrFetch("$generation:$cacheKey", networkFetch)
+            val html = requestCoalescer.getOrFetch("$generation:$netGen:$cacheKey$forceTag", networkFetch)
             val parsed = withContext(Dispatchers.Default) { parser(html) }
             val fetchedAt = System.currentTimeMillis()
             if (!clearingCache && generation == cacheGeneration) memoryPut(CachedEntry(parsed, fetchedAt))
@@ -748,8 +763,10 @@ class AnimeHeavenRepository(
         }
 
         val generation = cacheGeneration
+        val netGen = networkGenerationProvider()
+        val forceTag = if (forceRefresh && cacheKey.startsWith("gate:")) ":force" else ""
         return try {
-            val html = requestCoalescer.getOrFetch("$generation:$cacheKey", networkFetch)
+            val html = requestCoalescer.getOrFetch("$generation:$netGen:$cacheKey$forceTag", networkFetch)
             val parsed = withContext(Dispatchers.Default) { parser(html) }
             val fetchedAt = System.currentTimeMillis()
             if (!clearingCache && generation == cacheGeneration) memoryPut(CachedEntry(parsed, fetchedAt))

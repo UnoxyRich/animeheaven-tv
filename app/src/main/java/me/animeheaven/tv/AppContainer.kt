@@ -11,6 +11,7 @@ import coil3.network.okhttp.OkHttpNetworkFetcherFactory
 import coil3.request.allowRgb565
 import coil3.request.crossfade
 import java.io.File
+import java.util.Locale
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -28,6 +29,7 @@ import me.animeheaven.tv.data.local.AppDatabase
 import me.animeheaven.tv.data.local.AppSettingsStore
 import me.animeheaven.tv.data.model.ArtworkImageHeaders
 import me.animeheaven.tv.data.model.PreloadMode
+import me.animeheaven.tv.data.model.VideoCacheLimit
 import me.animeheaven.tv.data.network.AnimeArtworkResolver
 import me.animeheaven.tv.data.network.AnimeHeavenClient
 import me.animeheaven.tv.data.network.CachedDns
@@ -35,6 +37,7 @@ import me.animeheaven.tv.data.network.NetworkPolicy
 import me.animeheaven.tv.data.network.NetworkPreconnector
 import me.animeheaven.tv.data.network.SkipTimesClient
 import me.animeheaven.tv.data.repository.AnimeHeavenRepository
+import me.animeheaven.tv.data.runCatchingCancellable
 import okhttp3.OkHttpClient
 
 class AppContainer(context: Context) {
@@ -48,18 +51,23 @@ class AppContainer(context: Context) {
     val okHttpClient: OkHttpClient by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
         AnimeHeavenClient.defaultOkHttpClient(dns)
     }
-    val client: AnimeHeavenClient by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
-        AnimeHeavenClient(okHttpClient)
-    }
-    val database: AppDatabase by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
-        AppDatabase.build(appContext)
-    }
     val settingsStore: AppSettingsStore = AppSettingsStore(appContext)
     val networkPolicy: NetworkPolicy by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
         NetworkPolicy(appContext, settingsStore, dns)
     }
+    val client: AnimeHeavenClient by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
+        AnimeHeavenClient(okHttpClient, networkPolicy)
+    }
+    val database: AppDatabase by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
+        AppDatabase.build(appContext)
+    }
     private val repositoryLazy = lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
-        AnimeHeavenRepository(client, database, appContext.filesDir)
+        AnimeHeavenRepository(
+            client = client,
+            database = database,
+            snapshotDir = appContext.filesDir,
+            networkGenerationProvider = { networkPolicy.currentGeneration }
+        )
     }
     val repository: AnimeHeavenRepository by repositoryLazy
 
@@ -71,13 +79,24 @@ class AppContainer(context: Context) {
     val artworkResolver: AnimeArtworkResolver by artworkResolverLazy
 
     private val skipTimesClientLazy = lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
-        SkipTimesClient(okHttpClient, database.webCacheDao(), artworkResolver)
+        SkipTimesClient(okHttpClient, database.webCacheDao(), artworkResolver, networkPolicy)
     }
     val skipTimesClient: SkipTimesClient by skipTimesClientLazy
 
     private val videoCacheManagerLazy = lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
-        VideoCacheManager(appContext, okHttpClient).apply {
+        VideoCacheManager(
+            context = appContext,
+            baseOkHttpClient = okHttpClient,
+            networkPolicy = networkPolicy,
+            initialCacheLimit = settingsStore.settings.value.videoCacheLimit
+        ).apply {
             setVideoIndexPersistence { index -> repository.saveEpisodeVideoIndex(index) }
+            setMirrorRefreshCallback { epKey ->
+                runCatchingCancellable {
+                    val fresh = repository.resolveEpisodeStream(epKey, animeId = null, forceRefresh = true)
+                    fresh.videoSources.takeIf { it.isNotEmpty() }
+                }.getOrNull()
+            }
         }
     }
     val videoCacheManager: VideoCacheManager by videoCacheManagerLazy
@@ -134,6 +153,40 @@ class AppContainer(context: Context) {
      * Activity & Compose inflation.
      */
     fun warmUpOnStartup() {
+        // Observe network & VPN route transitions for the lifetime of the app
+        appScope.launch {
+            networkPolicy.transitions.collect { transition ->
+                if (transition.routeChanged || transition.cameOnline) {
+                    client.evictIdleConnections()
+                    NetworkPreconnector.resetCooldowns()
+                    if (repositoryLazy.isInitialized()) {
+                        repository.onNetworkRouteChanged()
+                    }
+                    if (videoCacheManagerLazy.isInitialized()) {
+                        videoCacheManager.onNetworkRouteChanged(transition)
+                    }
+                    if (preloaderLazy.isInitialized()) {
+                        preloader.onNetworkTransition(transition)
+                    }
+                    if (transition.snapshot.isOnline) {
+                        if (networkPolicy.shouldPreloadHomeDetails()) {
+                            NetworkPreconnector.preconnectAsync(okHttpClient)
+                        }
+                        if (videoCacheManagerLazy.isInitialized()) {
+                            val topHosts = videoCacheManager.mirrorHealthTracker.topHealthyHosts(limit = 3)
+                            if (topHosts.isNotEmpty()) {
+                                NetworkPreconnector.preconnectCdnHostsAsync(videoCacheManager.videoHttpClient, topHosts)
+                            }
+                        }
+                    }
+                } else if (transition.becameMetered || transition.becameUnmetered) {
+                    if (preloaderLazy.isInitialized()) {
+                        preloader.onNetworkTransition(transition)
+                    }
+                }
+            }
+        }
+
         startupJob = appScope.launch {
             launch { artworkResolver.hydrateRecentFromDisk() }
             // Initialize video cache & hydrate persisted MP4 moov seek indices immediately off main thread
@@ -151,17 +204,6 @@ class AppContainer(context: Context) {
             if (networkPolicy.shouldPreloadHomeDetails()) {
                 NetworkPreconnector.preconnectAsync(okHttpClient)
                 NetworkPreconnector.preconnectCdnHostsAsync(okHttpClient, listOf("graphql.anilist.co", "api.ani.zip"))
-            }
-
-            // Re-trigger startup waves automatically if device transitions from cellular -> Wi-Fi
-            launch {
-                var wasUnmetered = networkPolicy.isUnmeteredFlow.value
-                networkPolicy.isUnmeteredFlow.collect { unmetered ->
-                    if (unmetered && !wasUnmetered) {
-                        preloader.onUnmeteredNetworkAvailable()
-                    }
-                    wasUnmetered = unmetered
-                }
             }
 
             val fastFeed = runCatching { repository.hydrateHomeFastSync() }.getOrNull()
@@ -193,8 +235,24 @@ class AppContainer(context: Context) {
 
     @Suppress("DEPRECATION")
     fun onTrimMemory(level: Int) {
-        val aggressive = level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL ||
-            level == ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN
+        val uiHidden = level == ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN
+        if (uiHidden) {
+            // App switched/backgrounded: gently trim Coil to 50% and clear booster's scratch pool
+            // while keeping warm playback pools, gate streams, and video indices ready for instant return.
+            if (imageLoaderLazy.isInitialized()) {
+                runCatching {
+                    imageLoader.memoryCache?.let { memCache ->
+                        memCache.trimToSize(memCache.maxSize / 2)
+                    }
+                }
+            }
+            if (videoCacheManagerLazy.isInitialized()) {
+                runCatching { videoCacheManager.trimBufferPoolOnly() }
+            }
+            return
+        }
+
+        val aggressive = level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL
         val moderate = level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW
 
         if (imageLoaderLazy.isInitialized()) {
@@ -217,6 +275,10 @@ class AppContainer(context: Context) {
                 runCatching { videoCacheManager.trimMemory() }
             }
         }
+    }
+
+    suspend fun updateVideoCacheLimit(limit: VideoCacheLimit): Unit = withContext(Dispatchers.IO) {
+        videoCacheManager.updateCacheLimit(limit)
     }
 
     suspend fun clearAllCaches(): Unit = withContext(Dispatchers.IO) {
@@ -246,7 +308,22 @@ class AppContainer(context: Context) {
         val webKb = repository.getWebCacheBytes() / 1024L
         val pageCount = repository.getCachedPageCount()
         val imgMb = (imageLoader.diskCache?.size ?: 0L) / (1024L * 1024L)
-        val vidMb = videoCacheManager.cachedBytesSize() / (1024L * 1024L)
-        "Web: ${webKb} KB ($pageCount pages) • Images: ${imgMb} MB • Video: ${vidMb} MB"
+        val vidBytes = videoCacheManager.cachedBytesSize()
+        val maxBytes = videoCacheManager.maxCacheBytes()
+        "Web: ${webKb} KB ($pageCount pages) • Images: ${imgMb} MB • Video: ${formatBytesCompact(vidBytes)} / ${formatBytesCompact(maxBytes)}"
+    }
+
+    companion object {
+        private const val MB = 1024L * 1024L
+        private const val GB = 1024L * 1024L * 1024L
+
+        internal fun formatBytesCompact(bytes: Long): String {
+            val safe = bytes.coerceAtLeast(0L)
+            return if (safe >= GB) {
+                String.format(Locale.US, "%.1f GB", safe.toDouble() / GB.toDouble())
+            } else {
+                "${safe / MB} MB"
+            }
+        }
     }
 }

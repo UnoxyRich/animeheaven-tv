@@ -27,6 +27,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.delay
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -107,9 +108,15 @@ fun HomeScreen(
         when {
             state.isLoading && feed == null -> AhLoadingBox()
             state.errorMessage != null && feed == null -> {
+                val retryFocusRequester = remember { FocusRequester() }
+                LaunchedEffect(state.errorMessage) {
+                    delay(60L)
+                    runCatching { retryFocusRequester.requestFocus() }
+                }
                 AhErrorBox(
                     errorMessage = state.errorMessage ?: "Network error",
-                    onRetry = { viewModel.loadHome(forceRefresh = true) }
+                    onRetry = { viewModel.loadHome(forceRefresh = true) },
+                    retryModifier = Modifier.focusRequester(retryFocusRequester)
                 )
             }
             feed != null -> {

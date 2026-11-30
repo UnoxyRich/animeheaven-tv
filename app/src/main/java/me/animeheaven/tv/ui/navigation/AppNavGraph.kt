@@ -142,7 +142,8 @@ fun AppNavGraph(container: AppContainer) {
                         HomeViewModel(
                             container.repository,
                             container.settingsStore,
-                            container.preloader
+                            container.preloader,
+                            container.networkPolicy
                         )
                     }
                 )
@@ -179,7 +180,8 @@ fun AppNavGraph(container: AppContainer) {
                             CatalogKind.NEW,
                             "new.php",
                             "New Episodes",
-                            container.preloader
+                            container.preloader,
+                            container.networkPolicy
                         )
                     }
                 )
@@ -206,7 +208,8 @@ fun AppNavGraph(container: AppContainer) {
                             CatalogKind.POPULAR,
                             "popular.php",
                             "Popular Today",
-                            container.preloader
+                            container.preloader,
+                            container.networkPolicy
                         )
                     }
                 )
@@ -241,7 +244,8 @@ fun AppNavGraph(container: AppContainer) {
                             CatalogKind.SEASONAL,
                             path,
                             "$label Anime",
-                            container.preloader
+                            container.preloader,
+                            container.networkPolicy
                         )
                     }
                 )
@@ -272,7 +276,8 @@ fun AppNavGraph(container: AppContainer) {
                             CatalogKind.TAG,
                             tag,
                             "$tag Anime",
-                            container.preloader
+                            container.preloader,
+                            container.networkPolicy
                         )
                     }
                 )
@@ -326,7 +331,8 @@ fun AppNavGraph(container: AppContainer) {
                         SearchViewModel(
                             gateway = RepositorySearchGateway(container.repository),
                             initialKeyboardMode = container.settingsStore.settings.value.defaultKeyboardMode,
-                            preloader = container.preloader
+                            preloader = container.preloader,
+                            networkPolicy = container.networkPolicy
                         )
                     }
                 )
@@ -344,7 +350,13 @@ fun AppNavGraph(container: AppContainer) {
                 val animeId = entry.arguments?.getString("animeId").orEmpty()
                 val vm: DetailViewModel = viewModel(
                     factory = simpleFactory {
-                        DetailViewModel(container.repository, animeId, container.preloader, container.artworkResolver)
+                        DetailViewModel(
+                            container.repository,
+                            animeId,
+                            container.preloader,
+                            container.artworkResolver,
+                            container.networkPolicy
+                        )
                     }
                 )
                 AnimeDetailScreen(
@@ -386,7 +398,8 @@ fun AppNavGraph(container: AppContainer) {
                             initialCoverUrl = coverUrl,
                             progressScope = container.appScope,
                             videoCacheManager = container.videoCacheManager,
-                            preloader = container.preloader
+                            preloader = container.preloader,
+                            networkPolicy = container.networkPolicy
                         )
                     }
                 )
@@ -403,6 +416,7 @@ fun AppNavGraph(container: AppContainer) {
                     repository = container.repository,
                     onGetCacheSummary = { container.getCacheSummaryText() },
                     onClearAllCaches = { container.clearAllCaches() },
+                    onUpdateVideoCacheLimit = { limit -> container.updateVideoCacheLimit(limit) },
                     onBack = popBack
                 )
             }

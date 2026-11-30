@@ -8,6 +8,7 @@ import androidx.compose.runtime.getValue
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import me.animeheaven.tv.ui.navigation.AppNavGraph
 import me.animeheaven.tv.ui.components.LocalArtworkResolver
+import me.animeheaven.tv.ui.components.LocalNetworkPolicy
 import me.animeheaven.tv.ui.theme.AnimeHeavenTheme
 
 class MainActivity : ComponentActivity() {
@@ -19,7 +20,10 @@ class MainActivity : ComponentActivity() {
             // Observe ONLY themeId so changing non-theme settings never recomposes the root tree
             val themeId by container.settingsStore.themeId.collectAsStateWithLifecycle()
             AnimeHeavenTheme(themeId = themeId) {
-                CompositionLocalProvider(LocalArtworkResolver provides container.artworkResolver) {
+                CompositionLocalProvider(
+                    LocalArtworkResolver provides container.artworkResolver,
+                    LocalNetworkPolicy provides container.networkPolicy
+                ) {
                     AppNavGraph(container = container)
                 }
             }

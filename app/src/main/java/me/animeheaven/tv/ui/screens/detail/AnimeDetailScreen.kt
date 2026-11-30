@@ -126,9 +126,15 @@ fun AnimeDetailScreen(
     when {
         state.isLoading && detail == null -> AhLoadingBox()
         state.errorMessage != null && detail == null -> {
+            val retryFocusRequester = remember { FocusRequester() }
+            LaunchedEffect(state.errorMessage) {
+                delay(60L)
+                runCatching { retryFocusRequester.requestFocus() }
+            }
             AhErrorBox(
                 errorMessage = state.errorMessage ?: "Unable to load anime",
-                onRetry = { viewModel.load(forceRefresh = true) }
+                onRetry = { viewModel.load(forceRefresh = true) },
+                retryModifier = Modifier.focusRequester(retryFocusRequester)
             )
         }
         detail != null -> {

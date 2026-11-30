@@ -1,18 +1,23 @@
 package me.animeheaven.tv.data.cache
 
+import java.io.EOFException
 import java.net.InetAddress
 import java.net.UnknownHostException
+import me.animeheaven.tv.data.model.VideoCacheLimit
 import me.animeheaven.tv.data.network.CachedDns
 import me.animeheaven.tv.data.network.SkipSegmentType
 import me.animeheaven.tv.data.network.SkipTimesParser
 import me.animeheaven.tv.data.repository.CachedEntry
 import me.animeheaven.tv.ui.screens.player.MirrorQueueState
 import okhttp3.Dns
+import okio.Buffer
+import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
+import org.junit.Assert.fail
 import org.junit.Test
 
 class CacheAndMirrorHealthTest {
@@ -181,7 +186,30 @@ class CacheAndMirrorHealthTest {
     }
 
     @Test
+    fun `clearTransientCooldowns clears failure bans while preserving stub video markers`() {
+        var now = 10_000L
+        val tracker = MirrorHealthTracker(clockMs = { now })
+        val stub = "https://stub.cdn/video.mp4"
+        val failed = "https://good.cdn/video.mp4"
+        val healthy = "https://other.cdn/video.mp4"
+
+        assertEquals(90_000L, MirrorHealthTracker.FAILURE_COOLDOWN_MS)
+        tracker.recordProbeSuccess(stub, latencyMs = 10L, contentLength = 50_000L)
+        tracker.recordSuccess(failed, latencyMs = 30L)
+        tracker.recordFailure(failed)
+        tracker.recordSuccess(healthy, latencyMs = 150L)
+
+        // While failed is on cooldown: healthy (tier 0/0) > stub (tier 0/1) > failed (tier 1/0)
+        assertEquals(listOf(healthy, stub, failed), tracker.rankMirrors(listOf(stub, failed, healthy)))
+
+        // After route switch clearTransientCooldowns(), failed recovers ahead of healthy while stub stays last!
+        tracker.clearTransientCooldowns()
+        assertEquals(listOf(failed, healthy, stub), tracker.rankMirrors(listOf(stub, healthy, failed)))
+    }
+
+    @Test
     fun `videoCacheManager parses Content-Range headers and scales disk capacity`() {
+        val gb = 1024L * 1024L * 1024L
         assertEquals(
             169_854_846L,
             VideoCacheManager.parseTotalLengthFromHeaders("bytes 0-0/169854846", "1", 206)
@@ -195,13 +223,32 @@ class CacheAndMirrorHealthTest {
             VideoCacheManager.parseTotalLengthFromHeaders(null, "1024", 206)
         )
         assertEquals(
-            512L * 1024L * 1024L,
-            VideoCacheManager.calculateVideoCacheMaxBytes(2L * 1024L * 1024L * 1024L)
+            2L * gb,
+            VideoCacheManager.calculateVideoCacheMaxBytes(6L * gb, limit = VideoCacheLimit.AUTO)
         )
         assertEquals(
-            1024L * 1024L * 1024L,
-            VideoCacheManager.calculateVideoCacheMaxBytes(6L * 1024L * 1024L * 1024L)
+            4L * gb,
+            VideoCacheManager.calculateVideoCacheMaxBytes(24L * gb, limit = VideoCacheLimit.AUTO)
         )
+        assertEquals(1024L * 1024L, StreamingChunkBooster.CHUNK_SIZE_BYTES)
+    }
+
+    @Test
+    fun `streamingChunkBooster readExactlyInto reads zero-copy into target buffer and rejects short EOF`() {
+        val payload = ByteArray(4096) { (it % 251).toByte() }
+        val buffer = ByteArray(4096)
+        val source = Buffer().write(payload)
+        val count = StreamingChunkBooster.readExactlyInto(source, buffer, 4096)
+        assertEquals(4096, count)
+        assertArrayEquals(payload, buffer)
+
+        val shortSource = Buffer().write(ByteArray(100))
+        try {
+            StreamingChunkBooster.readExactlyInto(shortSource, buffer, 512)
+            fail("Expected EOFException on short stream")
+        } catch (_: EOFException) {
+            // Expected
+        }
     }
 
     @Test

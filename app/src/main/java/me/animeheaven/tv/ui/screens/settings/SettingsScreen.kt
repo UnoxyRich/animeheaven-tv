@@ -53,6 +53,7 @@ import me.animeheaven.tv.data.model.AhThemeId
 import me.animeheaven.tv.data.model.FeedViewMode
 import me.animeheaven.tv.data.model.KeyboardMode
 import me.animeheaven.tv.data.model.PreloadMode
+import me.animeheaven.tv.data.model.VideoCacheLimit
 import me.animeheaven.tv.data.repository.AnimeHeavenRepository
 import me.animeheaven.tv.ui.components.AhFocusableBox
 import me.animeheaven.tv.ui.components.AhIcons
@@ -74,6 +75,7 @@ fun SettingsScreen(
     repository: AnimeHeavenRepository,
     onGetCacheSummary: suspend () -> String = { "" },
     onClearAllCaches: suspend () -> Unit = {},
+    onUpdateVideoCacheLimit: suspend (VideoCacheLimit) -> Unit = {},
     onBack: () -> Unit
 ) {
     val settings by settingsStore.settings.collectAsStateWithLifecycle()
@@ -481,6 +483,63 @@ fun SettingsScreen(
                                 }
                                 Text(
                                     text = settings.preloadMode.subtitle,
+                                    color = palette.textMuted,
+                                    fontSize = 12.sp
+                                )
+                            }
+                        }
+
+                        SettingsCard(title = "Video Cache Limit") {
+                            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    VideoCacheLimit.entries.forEach { limit ->
+                                        OptionChip(
+                                            label = limit.label,
+                                            selected = settings.videoCacheLimit == limit,
+                                            onClick = {
+                                                settingsStore.setVideoCacheLimit(limit)
+                                                statusBanner = "Video Cache Limit: ${limit.label}"
+                                                scope.launch {
+                                                    onUpdateVideoCacheLimit(limit)
+                                                    cacheSummary = onGetCacheSummary()
+                                                }
+                                            },
+                                            modifier = Modifier.weight(1f)
+                                        )
+                                    }
+                                }
+                                Text(
+                                    text = "Controls maximum disk space used for instant episode caching (always preserves 1.0 GB free OS headroom).",
+                                    color = palette.textMuted,
+                                    fontSize = 12.sp
+                                )
+                            }
+                        }
+
+                        SettingsCard(title = "Large Buffer on Metered / Hotspot") {
+                            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    OptionChip(
+                                        label = "Off (64 MB buffer)",
+                                        selected = !settings.allowLargeCellularBuffer,
+                                        onClick = {
+                                            settingsStore.setAllowLargeCellularBuffer(false)
+                                            statusBanner = "Metered Buffer: 64 MB"
+                                        },
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                    OptionChip(
+                                        label = "On (Full-episode buffer)",
+                                        selected = settings.allowLargeCellularBuffer,
+                                        onClick = {
+                                            settingsStore.setAllowLargeCellularBuffer(true)
+                                            statusBanner = "Metered Buffer: Full Episode"
+                                        },
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                }
+                                Text(
+                                    text = "Buffer full episodes and Watch Next on metered or hotspot networks; off limits metered lookahead to 64 MB.",
                                     color = palette.textMuted,
                                     fontSize = 12.sp
                                 )

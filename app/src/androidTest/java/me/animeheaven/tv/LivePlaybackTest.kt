@@ -1,0 +1,115 @@
+package me.animeheaven.tv
+
+import android.os.SystemClock
+import android.view.SurfaceView
+import android.view.ViewGroup
+import androidx.compose.ui.test.junit4.createAndroidComposeRule
+import androidx.media3.common.MediaItem
+import androidx.media3.common.Player
+import androidx.media3.common.util.UnstableApi
+import androidx.media3.exoplayer.ExoPlayer
+import androidx.test.ext.junit.runners.AndroidJUnit4
+import androidx.test.platform.app.InstrumentationRegistry
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertTrue
+import org.junit.Rule
+import org.junit.Test
+import org.junit.runner.RunWith
+
+/** Exercises the real site, gate, cache data source, decoder and rendered video on the CI emulator. */
+@OptIn(UnstableApi::class)
+@RunWith(AndroidJUnit4::class)
+class LivePlaybackTest {
+    @get:Rule
+    val composeRule = createAndroidComposeRule<MainActivity>()
+
+    @Test
+    fun playsEpisodeOneAtDoubleSpeedForOneMinute() {
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        val app = instrumentation.targetContext.applicationContext as AnimeHeavenApplication
+        val container = app.container
+        val cache = container.videoCacheManager
+
+        // Resolve the episode from the live detail page, rather than freezing an expiring CDN URL.
+        val stream = runBlocking {
+            withTimeout(90_000L) {
+                val detail = container.repository.getAnimeDetail("bzr2a", forceRefresh = true)
+                assertEquals("Gushing over Magical Girls", detail.title)
+                val episode = detail.episodes.firstOrNull { it.numberLabel.trim() == "1" }
+                assertNotNull("Episode 1 missing from live detail page", episode)
+                container.repository.resolveEpisodeStream(episode!!.key, animeId = detail.id, forceRefresh = true)
+            }
+        }
+        assertTrue("No live episode mirrors were returned", stream.videoSources.isNotEmpty())
+        runBlocking { cache.probeMirrorsForPlayback(stream.videoSources, maxWaitMs = 5_000L) }
+        val url = cache.mirrorHealthTracker.rankMirrors(stream.videoSources).first()
+
+        lateinit var surface: SurfaceView
+        instrumentation.runOnMainSync {
+            surface = SurfaceView(composeRule.activity)
+            composeRule.activity.addContentView(surface, ViewGroup.LayoutParams(320, 180))
+        }
+        val surfaceDeadline = SystemClock.elapsedRealtime() + 15_000L
+        while (!surface.holder.surface.isValid && SystemClock.elapsedRealtime() < surfaceDeadline) {
+            Thread.sleep(100L)
+        }
+        assertTrue("Emulator did not create a video surface", surface.holder.surface.isValid)
+
+        lateinit var player: ExoPlayer
+        instrumentation.runOnMainSync {
+            val item = MediaItem.Builder()
+                .setMediaId(stream.episodeKey)
+                .setUri(url)
+                .setCustomCacheKey(cache.resolveCacheKey(stream.episodeKey, url))
+                .setClippingConfiguration(
+                    MediaItem.ClippingConfiguration.Builder().setEndPositionMs(60_000L).build()
+                )
+                .build()
+            player = ExoPlayer.Builder(composeRule.activity)
+                .setMediaSourceFactory(cache.buildProgressiveMediaSourceFactory())
+                .setLoadControl(cache.buildFastLoadControl())
+                .build()
+            player.setVideoSurfaceView(surface)
+            player.setMediaItem(item)
+            player.setPlaybackSpeed(2f)
+            player.prepare()
+            player.play()
+        }
+
+        try {
+            val deadline = SystemClock.elapsedRealtime() + 150_000L
+            var maximumPositionMs = 0L
+            var renderedFrames = 0
+            var ended = false
+            var failure: String? = null
+            var speed = 0f
+            while (!ended && failure == null && SystemClock.elapsedRealtime() < deadline) {
+                instrumentation.runOnMainSync {
+                    maximumPositionMs = maxOf(maximumPositionMs, player.currentPosition)
+                    player.videoDecoderCounters?.let {
+                        it.ensureUpdated()
+                        renderedFrames = maxOf(renderedFrames, it.renderedOutputBufferCount)
+                    }
+                    ended = player.playbackState == Player.STATE_ENDED
+                    failure = player.playerError?.let { "${it.errorCodeName}: ${it.message}" }
+                    speed = player.playbackParameters.speed
+                }
+                if (!ended && failure == null) Thread.sleep(250L)
+            }
+            println("Live playback: ended=$ended positionMs=$maximumPositionMs speed=$speed renderedFrames=$renderedFrames failure=$failure")
+            assertTrue("Live playback failed: $failure", failure == null)
+            assertTrue("Live playback did not finish the 60-second clip", ended)
+            assertTrue("Playback did not reach the end of the first minute: $maximumPositionMs", maximumPositionMs >= 58_000L)
+            assertTrue("Video decoder did not render any frames", renderedFrames > 0)
+            assertEquals(2f, speed, 0.01f)
+        } finally {
+            instrumentation.runOnMainSync {
+                player.release()
+                (surface.parent as? ViewGroup)?.removeView(surface)
+            }
+        }
+    }
+}

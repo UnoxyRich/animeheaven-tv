@@ -1,6 +1,7 @@
 package me.animeheaven.tv.data.network
 
 import androidx.compose.runtime.Immutable
+import java.io.IOException
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.CoroutineScope
@@ -34,7 +35,8 @@ data class SkipSegment(
 @Immutable
 data class EpisodeSkipTimes(
     val op: SkipSegment? = null,
-    val ed: SkipSegment? = null
+    val ed: SkipSegment? = null,
+    val failedTransiently: Boolean = false
 )
 
 object SkipTimesParser {
@@ -147,7 +149,8 @@ object SkipTimesParser {
 class SkipTimesClient(
     baseOkHttpClient: OkHttpClient,
     private val webCacheDao: WebCacheDao? = null,
-    private val artworkResolver: AnimeArtworkResolver? = null
+    private val artworkResolver: AnimeArtworkResolver? = null,
+    private val networkPolicy: NetworkPolicy? = null
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
@@ -187,7 +190,13 @@ class SkipTimesClient(
 
         return runCatchingCancellable {
             val malId = resolveMalIdCoalesced(animeTitle, normalized)
-                ?: return EpisodeSkipTimes()
+            if (malId == null) {
+                return if (networkPolicy?.isInHandoffOrOffline == true) {
+                    EpisodeSkipTimes(failedTransiently = true)
+                } else {
+                    EpisodeSkipTimes()
+                }
+            }
             val cacheKey = "aniskip:$malId:$episodeNumber"
             val now = System.currentTimeMillis()
             val cachedRow = withContext(Dispatchers.IO) { webCacheDao?.get(cacheKey) }
@@ -224,9 +233,9 @@ class SkipTimesClient(
                     skipTimesMemCache[memKey] = empty
                     return empty
                 }
-                else -> EpisodeSkipTimes()
+                else -> EpisodeSkipTimes(failedTransiently = true)
             }
-        }.getOrDefault(EpisodeSkipTimes())
+        }.getOrElse { EpisodeSkipTimes(failedTransiently = true) }
     }
 
     private suspend fun resolveMalIdCoalesced(rawTitle: String, normalized: String): Int? {
@@ -272,7 +281,7 @@ class SkipTimesClient(
 
         val storedVal = fastClient.readResponse(request) { resp ->
             cacheableMalId(resp.code, if (resp.code == 200) resp.body?.string().orEmpty() else "")
-        } ?: return null
+        } ?: throw IOException("Transient AniList error")
         malIdCache[normalized] = storedVal
         webCacheDao?.upsert(WebCacheEntity(dbKey, storedVal.toString(), now))
         return storedVal.takeIf { it > 0 }

@@ -6,6 +6,7 @@ import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.DataSpec
 import androidx.media3.datasource.cache.CacheDataSink
 import androidx.media3.datasource.cache.SimpleCache
+import java.io.EOFException
 import java.io.IOException
 import java.io.RandomAccessFile
 import java.util.concurrent.ConcurrentHashMap
@@ -29,18 +30,20 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withTimeoutOrNull
 import me.animeheaven.tv.data.network.AnimeHeavenClient
+import me.animeheaven.tv.data.network.NetworkPolicy
 import me.animeheaven.tv.data.network.readResponse
 import me.animeheaven.tv.data.runCatchingCancellable
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import okio.BufferedSource
 
 /**
- * Multi-mirror parallel HTTP-Range chunk feeder for Media3 SimpleCache.
+ * Multi-mirror parallel HTTP-Range 1 MB chunk feeder for Media3 SimpleCache.
  *
  * Uses [Mp4MoovSeekParser] to assemble faststart or multi-chunk tail `moov` atoms and build
  * exact `(timeMs -> byteOffset)` keyframe seek tables, pins preloaded hot windows in
- * [PinnedPriorityCacheEvictor], and feeds active playback immediately at the playhead frontier
- * with zero blind-spot gaps.
+ * [PinnedPriorityCacheEvictor], adapts lookahead windows dynamically on Wi-Fi/Ethernet/VPN
+ * vs metered networks, and hot-swaps refreshed CDN mirrors seamlessly in-place.
  */
 @OptIn(UnstableApi::class)
 class StreamingChunkBooster(
@@ -50,23 +53,30 @@ class StreamingChunkBooster(
     private val mirrorHealthTracker: MirrorHealthTracker? = null,
     private val cacheEvictor: PinnedPriorityCacheEvictor? = null,
     private val lowRamDevice: Boolean = false,
-    private val onVideoIndexReady: (suspend (EpisodeVideoIndex) -> Unit)? = null
+    private val networkPolicy: NetworkPolicy? = null,
+    private val onVideoIndexReady: (suspend (EpisodeVideoIndex) -> Unit)? = null,
+    private val onMirrorsNeedRefresh: (suspend (episodeKey: String) -> List<String>?)? = null,
+    private val onChunkCommitted: ((bytesCommitted: Long) -> Unit)? = null
 ) {
+    private class ExpiredMirrorHttpException(val code: Int, message: String) : IOException(message)
+
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-    private val slidingAheadWindowBytes: Long =
-        if (lowRamDevice) LOW_RAM_SLIDING_AHEAD_WINDOW_BYTES else SLIDING_AHEAD_WINDOW_BYTES
 
     private class BoostSession(
         val cacheKey: String,
-        val mirrors: List<String>,
+        val episodeKey: String?,
+        @Volatile var mirrors: List<String>,
         val totalLength: Long,
         @Volatile var videoIndex: EpisodeVideoIndex? = null
     ) {
         val queueMutex = Mutex()
+        val mirrorRefreshMutex = Mutex()
         val inFlightChunks = HashSet<Long>()
         val failedChunkAttempts = ConcurrentHashMap<Long, Int>()
         val wakeup = Channel<Unit>(Channel.CONFLATED)
         @Volatile var lastDemotedTrailingByte: Long = 0L
+        @Volatile var lastPinnedAnchorByte: Long = Long.MIN_VALUE
+        @Volatile var lastMirrorRefreshAtMs: Long = 0L
     }
 
     @Volatile
@@ -103,6 +113,35 @@ class StreamingChunkBooster(
 
     fun trimBuffers() {
         reusableBufferPool.clear()
+    }
+
+    fun isActiveFor(episodeKey: String?): Boolean {
+        if (episodeKey.isNullOrBlank()) return false
+        val session = activeSession ?: return false
+        return streamingJob?.isActive == true && session.episodeKey == episodeKey
+    }
+
+    fun currentActiveMirrors(): List<String> = activeSession?.mirrors ?: emptyList()
+
+    /**
+     * Hot-swaps fresh CDN mirrors (e.g. after VPN/interface switch or expired gate token)
+     * into the live [BoostSession] without cancelling active playback or workers.
+     */
+    fun updateActiveMirrors(episodeKey: String, freshMirrors: List<String>) {
+        if (freshMirrors.isEmpty()) return
+        val session = activeSession ?: return
+        if (!session.episodeKey.isNullOrBlank() && episodeKey.isNotBlank() && session.episodeKey != episodeKey) {
+            return
+        }
+        session.mirrors = freshMirrors
+        session.failedChunkAttempts.clear()
+        session.wakeup.trySend(Unit)
+    }
+
+    fun onNetworkRouteChanged() {
+        val session = activeSession ?: return
+        session.failedChunkAttempts.clear()
+        session.wakeup.trySend(Unit)
     }
 
     /**
@@ -147,7 +186,7 @@ class StreamingChunkBooster(
             }
             cacheEvictor?.markHotWindow(cacheKey, firstMoovChunk, moovEnd)
         } else if (chunk0Bytes != null && !containsMp4MoovAtom(chunk0Bytes, chunk0Bytes.size)) {
-            // Non-faststart MP4 without explicit mdat length: warm trailing 3 chunks (up to 1.5 MB).
+            // Non-faststart MP4 without explicit mdat length: warm trailing chunks (up to 3 MB).
             val tailStart = alignChunkStart((totalLength - 1L).coerceAtLeast(0L))
             for (step in 0 until FALLBACK_TAIL_MOOV_CHUNKS) {
                 val c = tailStart - step * CHUNK_SIZE_BYTES
@@ -316,8 +355,9 @@ class StreamingChunkBooster(
     }
 
     /**
-     * Runs 3-4 parallel workers maintaining a 48 MB (24 MB low-RAM) ahead cache buffer right from
-     * the playhead/buffer frontier plus the exact post-OP skip landing zone until cancelled/stopped.
+     * Runs 2–4 parallel workers maintaining a dynamic disk lookahead buffer (up to 512 MB / full
+     * episode on unmetered Wi-Fi/Ethernet/VPN, or 64 MB on metered networks unless override is on)
+     * plus the exact post-OP skip landing zone until cancelled/stopped.
      */
     fun startStreamingBoost(
         cacheKey: String,
@@ -326,7 +366,8 @@ class StreamingChunkBooster(
         initialPositionMs: Long,
         initialDurationMs: Long,
         opEndMs: Long,
-        videoIndex: EpisodeVideoIndex? = null
+        videoIndex: EpisodeVideoIndex? = null,
+        episodeKey: String? = null
     ) {
         if (mirrors.isEmpty() || totalLength <= 0L) return
         streamingJob?.cancel()
@@ -337,6 +378,7 @@ class StreamingChunkBooster(
         }
         val session = BoostSession(
             cacheKey = cacheKey,
+            episodeKey = episodeKey,
             mirrors = mirrors,
             totalLength = totalLength,
             videoIndex = videoIndex
@@ -348,17 +390,32 @@ class StreamingChunkBooster(
         currentOpEndMs = opEndMs.coerceAtLeast(0L)
         lastSeekEventAtMs = System.currentTimeMillis()
 
-        val distinctHosts = mirrors.mapNotNull { runCatching { Uri.parse(it).host }.getOrNull() }.distinct().size
-        val workerCount = if (distinctHosts >= 2) MULTI_MIRROR_WORKERS else SINGLE_HOST_WORKERS
+        val maxWorkerCount = MULTI_MIRROR_WORKERS
 
         streamingJob = scope.launch {
             coroutineScope {
-                (0 until workerCount).map { workerIdx ->
+                (0 until maxWorkerCount).map { workerIdx ->
                     launch(Dispatchers.IO) {
                         val buffer = acquireBuffer()
                         var attemptShift = 0
                         try {
                             while (isActive && activeSession === session) {
+                                val currentMirrors = session.mirrors
+                                if (currentMirrors.isEmpty()) {
+                                    withTimeoutOrNull(650L) { session.wakeup.receive() }
+                                    continue
+                                }
+                                val distinctHosts = currentMirrors
+                                    .mapNotNull { runCatching { Uri.parse(it).host }.getOrNull() }
+                                    .distinct()
+                                    .size
+                                val allowedWorkers = networkPolicy?.activeStreamingWorkers(distinctHosts)
+                                    ?: if (distinctHosts >= 2) MULTI_MIRROR_WORKERS else SINGLE_HOST_WORKERS
+                                if (workerIdx >= allowedWorkers) {
+                                    withTimeoutOrNull(1_000L) { session.wakeup.receive() }
+                                    continue
+                                }
+
                                 val nextStart = claimNextStreamChunk(session)
                                 if (nextStart == null) {
                                     withTimeoutOrNull(650L) {
@@ -367,9 +424,12 @@ class StreamingChunkBooster(
                                     continue
                                 }
                                 val len = minOf(CHUNK_SIZE_BYTES, session.totalLength - nextStart)
-                                val mirrorUrl = pickAdaptiveMirror(session.mirrors, workerIdx, attemptShift)
-                                val bytesRead = try {
-                                    fetchAndCommitChunk(
+                                val mirrorUrl = pickAdaptiveMirror(currentMirrors, workerIdx, attemptShift)
+                                var chunkResult = 0
+                                var expiredToken = false
+                                var hadIoFailure = false
+                                try {
+                                    chunkResult = fetchAndCommitChunk(
                                         cacheKey = session.cacheKey,
                                         mirrorUrl = mirrorUrl,
                                         chunkStart = nextStart,
@@ -379,18 +439,51 @@ class StreamingChunkBooster(
                                     )
                                 } catch (ce: CancellationException) {
                                     throw ce
+                                } catch (_: ExpiredMirrorHttpException) {
+                                    expiredToken = true
+                                    chunkResult = -1
                                 } catch (_: IOException) {
-                                    -1
+                                    hadIoFailure = true
+                                    chunkResult = -1
                                 } finally {
                                     releaseChunk(session, nextStart)
                                 }
-                                if (bytesRead < 0) {
-                                    session.failedChunkAttempts[nextStart] =
-                                        (session.failedChunkAttempts[nextStart] ?: 0) + 1
-                                    attemptShift++
-                                    delay(120L)
-                                } else {
-                                    attemptShift = 0
+
+                                when {
+                                    expiredToken -> {
+                                        val refreshed = refreshSessionMirrorsIfNeeded(session)
+                                        if (refreshed) {
+                                            attemptShift = 0
+                                        } else {
+                                            mirrorHealthTracker?.recordFailure(mirrorUrl)
+                                            session.failedChunkAttempts[nextStart] =
+                                                (session.failedChunkAttempts[nextStart] ?: 0) + 1
+                                            attemptShift++
+                                            delay(200L)
+                                        }
+                                    }
+                                    hadIoFailure -> {
+                                        val policy = networkPolicy
+                                        if (policy != null && policy.isInHandoffOrOffline) {
+                                            // Ride out brief offline/VPN handoff without poisoning mirrors or burning retries
+                                            policy.awaitOnline(HANDOFF_ONLINE_WAIT_MS)
+                                            attemptShift = 0
+                                        } else {
+                                            session.failedChunkAttempts[nextStart] =
+                                                (session.failedChunkAttempts[nextStart] ?: 0) + 1
+                                            attemptShift++
+                                            delay(120L)
+                                        }
+                                    }
+                                    chunkResult < 0 -> {
+                                        session.failedChunkAttempts[nextStart] =
+                                            (session.failedChunkAttempts[nextStart] ?: 0) + 1
+                                        attemptShift++
+                                        delay(120L)
+                                    }
+                                    else -> {
+                                        attemptShift = 0
+                                    }
                                 }
                             }
                         } finally {
@@ -398,6 +491,28 @@ class StreamingChunkBooster(
                         }
                     }
                 }
+            }
+        }
+    }
+
+    private suspend fun refreshSessionMirrorsIfNeeded(session: BoostSession): Boolean {
+        val epKey = session.episodeKey?.takeIf { it.isNotBlank() } ?: return false
+        val callback = onMirrorsNeedRefresh ?: return false
+        return session.mirrorRefreshMutex.withLock {
+            val now = System.currentTimeMillis()
+            if (now - session.lastMirrorRefreshAtMs < MIRROR_REFRESH_COOLDOWN_MS) {
+                return@withLock session.lastMirrorRefreshAtMs > 0L
+            }
+            session.lastMirrorRefreshAtMs = now
+            val fresh = runCatchingCancellable { callback(epKey) }.getOrNull()
+            if (!fresh.isNullOrEmpty()) {
+                val ranked = mirrorHealthTracker?.rankMirrors(fresh) ?: fresh
+                session.mirrors = ranked
+                session.failedChunkAttempts.clear()
+                session.wakeup.trySend(Unit)
+                true
+            } else {
+                false
             }
         }
     }
@@ -410,7 +525,7 @@ class StreamingChunkBooster(
         if (durationMs > 0L) currentDurationMs = durationMs
         if (opEndMs > 0L) currentOpEndMs = opEndMs
 
-        // Demote watched chunks > 3 minutes behind playhead so they evict before preloaded anime starts
+        // Demote watched chunks > 5 minutes behind playhead so they evict before preloaded anime starts
         val session = activeSession
         val resolvedDur = currentDurationMs
         if (session != null && clamped > TRAILING_DEMOTE_BACK_BUFFER_MS && resolvedDur > 0L) {
@@ -426,6 +541,7 @@ class StreamingChunkBooster(
 
         if (abs(clamped - prev) > SEEK_JUMP_THRESHOLD_MS) {
             lastSeekEventAtMs = System.currentTimeMillis()
+            session?.lastPinnedAnchorByte = Long.MIN_VALUE
             session?.wakeup?.trySend(Unit)
         }
     }
@@ -463,17 +579,30 @@ class StreamingChunkBooster(
 
             val targetMs = maxOf(playheadMs, currentBufferedMs)
             val estByte = resolveByteOffset(session.videoIndex, targetMs, durMs, session.totalLength)
-            // Start boosting immediately at the playhead/buffer frontier (0 blind-spot chunks).
             val aheadAnchor = alignChunkStart(estByte.coerceAtLeast(0L))
-            val maxAhead = minOf(session.totalLength, aheadAnchor + slidingAheadWindowBytes)
-            cacheEvictor?.markHotWindow(session.cacheKey, aheadAnchor, minOf(session.totalLength, aheadAnchor + ACTIVE_PIN_AHEAD_BYTES))
+            val aheadWindow = networkPolicy?.activeStreamingAheadWindowBytes(lowRamDevice)
+                ?: if (lowRamDevice) LOW_RAM_SLIDING_AHEAD_WINDOW_BYTES else SLIDING_AHEAD_WINDOW_BYTES
+            val pinAhead = networkPolicy?.activeStreamingPinAheadBytes(lowRamDevice)
+                ?: ACTIVE_PIN_AHEAD_BYTES
+            val maxAhead = minOf(session.totalLength, aheadAnchor + aheadWindow)
 
-            // 1. Prioritize post-OP skip destination (1.5 MB) if playhead is still before OP end
+            // Throttle markHotWindow updates to every 4 MB advance (or immediately on seek)
+            val lastPinned = session.lastPinnedAnchorByte
+            if (lastPinned == Long.MIN_VALUE || abs(aheadAnchor - lastPinned) >= HOT_WINDOW_PIN_STEP_BYTES) {
+                session.lastPinnedAnchorByte = aheadAnchor
+                cacheEvictor?.markHotWindow(
+                    session.cacheKey,
+                    aheadAnchor,
+                    minOf(session.totalLength, aheadAnchor + pinAhead)
+                )
+            }
+
+            // 1. Prioritize post-OP skip destination (2 MB) if playhead is still before OP end
             if (opEnd > playheadMs + 4_000L && durMs > 0L) {
                 val opByte = alignChunkStart(
                     resolveByteOffset(session.videoIndex, opEnd, durMs, session.totalLength)
                 )
-                for (step in 0 until 3) {
+                for (step in 0 until 2) {
                     val cStart = opByte + step * CHUNK_SIZE_BYTES
                     if (isChunkClaimable(session, cStart)) {
                         session.inFlightChunks.add(cStart)
@@ -565,8 +694,14 @@ class StreamingChunkBooster(
 
         val expectedLen = chunkLen.toInt()
         val startNs = System.nanoTime()
-        val bytes = try {
+        val totalRead = try {
             videoHttpClient.readResponse(req) { resp ->
+                if (resp.code in EXPIRED_MIRROR_HTTP_CODES) {
+                    throw ExpiredMirrorHttpException(
+                        resp.code,
+                        "Expired/auth HTTP ${resp.code} for range $chunkStart-$rangeEnd"
+                    )
+                }
                 if (!isValidChunkResponse(
                         resp.code, resp.header("Content-Range"), resp.header("Content-Type"),
                         resp.header("Content-Encoding"), chunkStart, rangeEnd, totalLength,
@@ -576,33 +711,51 @@ class StreamingChunkBooster(
                     throw IOException("Invalid HTTP ${resp.code} response for range $chunkStart-$rangeEnd")
                 }
                 val source = resp.body?.source() ?: throw IOException("Empty chunk body")
-                source.readByteArray(expectedLen.toLong())
+                readExactlyInto(source, buffer, expectedLen)
             }
         } catch (ce: CancellationException) {
             throw ce
+        } catch (expired: ExpiredMirrorHttpException) {
+            throw expired
         } catch (err: IOException) {
-            mirrorHealthTracker?.recordFailure(mirrorUrl)
+            if (networkPolicy?.isInHandoffOrOffline != true) {
+                mirrorHealthTracker?.recordFailure(mirrorUrl)
+            }
             throw err
         }
 
         currentCoroutineContext().ensureActive()
-        val totalRead = bytes.size
-        bytes.copyInto(buffer)
 
         val elapsedMs = ((System.nanoTime() - startNs) / 1_000_000L).coerceAtLeast(1L)
         mirrorHealthTracker?.recordChunkThroughput(mirrorUrl, totalRead.toLong(), elapsedMs)
 
-        if (!commitValidatedChunk(cacheKey, chunkStart, buffer, totalRead)) delay(120L)
+        if (!commitValidatedChunk(cacheKey, chunkStart, buffer, totalRead)) {
+            delay(120L)
+        } else {
+            onChunkCommitted?.invoke(totalRead.toLong())
+        }
         return totalRead
     }
 
-    internal suspend fun commitValidatedChunk(cacheKey: String, chunkStart: Long, buffer: ByteArray, bytes: Int): Boolean {
+    internal suspend fun commitValidatedChunk(
+        cacheKey: String,
+        chunkStart: Long,
+        buffer: ByteArray,
+        bytes: Int
+    ): Boolean {
         val end = chunkStart + bytes
         var position = chunkStart
         while (position < end) {
             currentCoroutineContext().ensureActive()
-            val span = simpleCache.startReadWriteNonBlocking(cacheKey, position, end - position)
-                ?: return false
+            var span = simpleCache.startReadWriteNonBlocking(cacheKey, position, end - position)
+            if (span == null) {
+                delay(SPAN_LOCK_RETRY_DELAY_MS)
+                if (isChunkCached(cacheKey, position, end - position)) {
+                    return true
+                }
+                span = simpleCache.startReadWriteNonBlocking(cacheKey, position, end - position)
+                    ?: return false
+            }
             if (span.isCached) {
                 position = minOf(end, span.position + span.length)
                 continue
@@ -632,6 +785,23 @@ class StreamingChunkBooster(
 
     companion object {
         private val CONTENT_RANGE = Regex("""bytes (\d+)-(\d+)/(\d+)""", RegexOption.IGNORE_CASE)
+        private val EXPIRED_MIRROR_HTTP_CODES = setOf(401, 403, 410)
+
+        /**
+         * Zero-copy exact read directly from Okio [BufferedSource] into a pooled [ByteArray].
+         */
+        internal fun readExactlyInto(source: BufferedSource, buffer: ByteArray, expectedLen: Int): Int {
+            require(expectedLen in 0..buffer.size) { "expectedLen=$expectedLen exceeds buffer=${buffer.size}" }
+            var offset = 0
+            while (offset < expectedLen) {
+                val read = source.read(buffer, offset, expectedLen - offset)
+                if (read == -1) {
+                    throw EOFException("Unexpected EOF at $offset/$expectedLen bytes")
+                }
+                offset += read
+            }
+            return offset
+        }
 
         internal fun isValidChunkResponse(
             code: Int, range: String?, type: String?, encoding: String?, start: Long, end: Long,
@@ -651,11 +821,12 @@ class StreamingChunkBooster(
                 (contentLength == null || contentLength == end - start + 1L)
         }
 
-        const val CHUNK_SIZE_BYTES = 512L * 1024L
-        private const val SLIDING_AHEAD_WINDOW_BYTES = 48L * 1024L * 1024L
-        private const val LOW_RAM_SLIDING_AHEAD_WINDOW_BYTES = 24L * 1024L * 1024L
-        private const val ACTIVE_PIN_AHEAD_BYTES = 16L * 1024L * 1024L
-        private const val TRAILING_DEMOTE_BACK_BUFFER_MS = 180_000L
+        const val CHUNK_SIZE_BYTES = 1024L * 1024L
+        private const val SLIDING_AHEAD_WINDOW_BYTES = NetworkPolicy.UNMETERED_AHEAD_WINDOW_BYTES
+        private const val LOW_RAM_SLIDING_AHEAD_WINDOW_BYTES = NetworkPolicy.UNMETERED_LOW_RAM_AHEAD_WINDOW_BYTES
+        private const val ACTIVE_PIN_AHEAD_BYTES = NetworkPolicy.UNMETERED_PIN_AHEAD_BYTES
+        private const val HOT_WINDOW_PIN_STEP_BYTES = 4L * 1024L * 1024L
+        private const val TRAILING_DEMOTE_BACK_BUFFER_MS = 300_000L
         private const val TRAILING_DEMOTE_STEP_BYTES = 4L * 1024L * 1024L
         private const val FALLBACK_TAIL_MOOV_CHUNKS = 3
         private const val MAX_PRELOAD_WORKERS = 4
@@ -664,6 +835,9 @@ class StreamingChunkBooster(
         private const val MAX_CHUNK_RETRIES = 3
         private const val MAX_POOL_BUFFERS = 6
         private const val SEEK_JUMP_THRESHOLD_MS = 4_000L
+        private const val SPAN_LOCK_RETRY_DELAY_MS = 80L
+        private const val MIRROR_REFRESH_COOLDOWN_MS = 8_000L
+        private const val HANDOFF_ONLINE_WAIT_MS = 12_000L
 
         fun alignChunkStart(byteOffset: Long): Long =
             (byteOffset.coerceAtLeast(0L) / CHUNK_SIZE_BYTES) * CHUNK_SIZE_BYTES
@@ -732,7 +906,7 @@ class StreamingChunkBooster(
                 }
                 totalWindowChunks = chunkCount
             } else if (resumePositionMs > 10_000L && effectiveDurMs > 0L) {
-                // Widen CBR fallback lead by 2 chunks (1 MB) to absorb anime VBR variance.
+                // Widen CBR fallback lead by 2 chunks (2 MB) to absorb anime VBR variance.
                 val est = estimateByteOffset(resumePositionMs, effectiveDurMs, totalLength)
                 startByte = alignChunkStart((est - 2L * CHUNK_SIZE_BYTES).coerceAtLeast(0L))
                 totalWindowChunks = chunkCount + 2
@@ -749,7 +923,7 @@ class StreamingChunkBooster(
             if (opEndMs > 5_000L && effectiveDurMs > 0L) {
                 val opByte = resolveByteOffset(videoIndex, opEndMs, effectiveDurMs, totalLength)
                 val opStart = alignChunkStart(opByte)
-                for (step in 0 until 3) {
+                for (step in 0 until 2) {
                     val c = opStart + step * CHUNK_SIZE_BYTES
                     if (c < totalLength) ordered.add(c)
                 }

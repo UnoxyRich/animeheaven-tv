@@ -222,8 +222,8 @@ jobs:
             ~/.android/avd/animeheaven-tv.avd/config.ini
           key: android-avd-tv-v1-${{ runner.os }}-36-x86_64
 
-      - name: Boot Android TV Emulator (API 36, tv_1080p) & capture walkthrough screenshots
-        timeout-minutes: 14
+      - name: Boot Android TV Emulator, run live playback and capture walkthrough screenshots
+        timeout-minutes: 20
         uses: reactivecircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d # v2.38.0
         with:
           api-level: 36

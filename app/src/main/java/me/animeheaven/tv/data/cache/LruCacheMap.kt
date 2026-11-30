@@ -37,6 +37,13 @@ class LruCacheMap<K, V>(private val maxEntries: Int) {
     fun size(): Int = map.size
 
     @Synchronized
+    fun mapValuesInPlace(transform: (K, V) -> V) {
+        for (entry in map.entries) {
+            entry.setValue(transform(entry.key, entry.value))
+        }
+    }
+
+    @Synchronized
     fun trimToSize(targetSize: Int) {
         val cap = targetSize.coerceAtLeast(0)
         if (map.size <= cap) return

@@ -1,5 +1,6 @@
 package me.animeheaven.tv.ui.screens.search
 
+import java.io.IOException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.Flow
@@ -13,9 +14,13 @@ import kotlinx.coroutines.test.setMain
 import me.animeheaven.tv.data.model.AnimeCard
 import me.animeheaven.tv.data.model.FastSearchItem
 import me.animeheaven.tv.data.model.KeyboardMode
+import me.animeheaven.tv.data.network.NetworkPolicy
+import me.animeheaven.tv.data.network.NetworkSnapshot
+import me.animeheaven.tv.data.network.NetworkTransport
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
@@ -30,11 +35,13 @@ class SearchViewModelTest {
         val fastQueries = mutableListOf<String>()
         val fullQueries = mutableListOf<String>()
         val recorded = mutableListOf<String>()
+        var failFastSearch = false
 
         override fun observeRecentSearches(): Flow<List<String>> = recentFlow
 
         override suspend fun fastSearch(query: String): List<FastSearchItem> {
             fastQueries.add(query)
+            if (failFastSearch) throw IOException("offline")
             return listOf(
                 FastSearchItem("0pqfl", "Black Clover 2nd Season", "https://animeheaven.me/image.php?82gob")
             )
@@ -122,5 +129,53 @@ class SearchViewModelTest {
         assertEquals(emptyList<String>(), gateway.fastQueries)
         assertEquals(listOf("clover", "dandadan"), gateway.fullQueries)
         assertTrue(vm.uiState.value.isFullSearchMode)
+    }
+
+    @Test
+    fun `retryLastSearch preserves fast-search mode and auto-recovers on network restore`() = runTest {
+        val gateway = FakeSearchGateway().apply { failFastSearch = true }
+        val policy = NetworkPolicy(
+            context = null,
+            settingsStore = null,
+            scope = this,
+            registerSystemCallback = false,
+            initialSnapshotOverride = NetworkSnapshot(
+                isOnline = false,
+                isValidated = false,
+                isMetered = true,
+                isVpn = false,
+                transport = NetworkTransport.NONE,
+                networkHandle = 0L,
+                dnsFingerprint = 0,
+                generation = 0L
+            )
+        )
+        val vm = SearchViewModel(gateway = gateway, debounceMillis = 100L, networkPolicy = policy)
+        vm.appendChar("frieren")
+        advanceTimeBy(150L)
+        advanceUntilIdle()
+
+        assertEquals(listOf("frieren"), gateway.fastQueries)
+        assertEquals(emptyList<String>(), gateway.fullQueries)
+        assertFalse(vm.uiState.value.isFullSearchMode)
+        assertEquals("offline", vm.uiState.value.errorMessage)
+
+        // Network returns -> auto-retries fastSearch (NOT fullSearch!)
+        gateway.failFastSearch = false
+        policy.handleCapabilitiesUpdate(
+            networkHandle = 10L,
+            isOnline = true,
+            isValidated = true,
+            isMetered = false,
+            isVpn = false,
+            transport = NetworkTransport.WIFI
+        )
+        advanceUntilIdle()
+
+        assertEquals(listOf("frieren", "frieren"), gateway.fastQueries)
+        assertEquals(emptyList<String>(), gateway.fullQueries)
+        assertNull(vm.uiState.value.errorMessage)
+        assertEquals(1, vm.uiState.value.fastResults.size)
+        assertFalse(vm.uiState.value.isFullSearchMode)
     }
 }

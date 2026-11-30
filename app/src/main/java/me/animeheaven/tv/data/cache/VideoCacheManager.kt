@@ -30,6 +30,7 @@ import java.net.URI
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -43,7 +44,10 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+import me.animeheaven.tv.data.model.VideoCacheLimit
 import me.animeheaven.tv.data.network.AnimeHeavenClient
+import me.animeheaven.tv.data.network.NetworkPolicy
+import me.animeheaven.tv.data.network.NetworkTransition
 import me.animeheaven.tv.data.network.awaitResponse
 import me.animeheaven.tv.data.runCatchingCancellable
 import okhttp3.ConnectionPool
@@ -172,6 +176,25 @@ class MirrorHealthTracker(
         }
     }
 
+    /**
+     * Clears transient failure cooldowns (e.g. after a Wi-Fi/Ethernet/VPN route change) while
+     * preserving permanent `< 1 MB` stub markers and learned throughput rankings.
+     */
+    fun clearTransientCooldowns() {
+        val now = clockMs()
+        for ((host, stats) in statsByHost) {
+            if (stats.failureCount > 0 || stats.lastFailureAtMs > 0L) {
+                val cleared = stats.copy(failureCount = 0, lastFailureAtMs = 0L)
+                statsByHost[host] = cleared
+                persistHost(host, cleared, forcePersist = true)
+            }
+        }
+        // Keep lastPersistedAtMs fresh for hosts we just updated
+        if (prefs != null && now > 0L) {
+            statsByHost.keys.forEach { lastPersistedAtMs.putIfAbsent(it, now) }
+        }
+    }
+
     fun hasFreshStats(url: String): Boolean {
         val host = extractHost(url) ?: return false
         val stats = statsByHost[host] ?: return false
@@ -244,7 +267,7 @@ class MirrorHealthTracker(
         runCatching { URI(url).host?.lowercase() }.getOrNull()
 
     companion object {
-        const val FAILURE_COOLDOWN_MS = 10 * 60_000L
+        const val FAILURE_COOLDOWN_MS = 90_000L
         const val MIN_VALID_VIDEO_BYTES = 1_000_000L
         const val FAST_THROUGHPUT_BPS = 300_000L
         const val THROTTLED_THROUGHPUT_BPS = 180_000L
@@ -258,7 +281,9 @@ class VideoCacheManager(
     baseOkHttpClient: OkHttpClient,
     val mirrorHealthTracker: MirrorHealthTracker = MirrorHealthTracker(
         prefs = context.applicationContext.getSharedPreferences("ah_mirror_health", Context.MODE_PRIVATE)
-    )
+    ),
+    private val networkPolicy: NetworkPolicy? = null,
+    initialCacheLimit: VideoCacheLimit = VideoCacheLimit.AUTO
 ) {
     private val appContext = context.applicationContext
     private val isLowRamDevice: Boolean = run {
@@ -269,8 +294,17 @@ class VideoCacheManager(
     private val boosterLock = Any()
     private var boosterStartJob: Job? = null
     private val databaseProvider = StandaloneDatabaseProvider(appContext)
+    @Volatile
+    private var currentCacheLimit: VideoCacheLimit = initialCacheLimit
+    private val bytesCachedSinceRecheck = AtomicLong(0L)
+
     val cacheEvictor = PinnedPriorityCacheEvictor(
-        maxBytes = calculateVideoCacheMaxBytes(appContext.cacheDir.usableSpace)
+        maxBytes = calculateVideoCacheMaxBytes(
+            usableSpaceBytes = appContext.cacheDir.usableSpace,
+            existingCacheBytes = computeDirectoryBytesFast(cacheDir),
+            limit = currentCacheLimit,
+            osHeadroomBytes = TV_OS_HEADROOM_BYTES
+        )
     )
     val simpleCache: SimpleCache = SimpleCache(
         cacheDir,
@@ -287,6 +321,7 @@ class VideoCacheManager(
             }
         )
         .connectionPool(ConnectionPool(20, 5, TimeUnit.MINUTES))
+        .pingInterval(25, TimeUnit.SECONDS)
         .retryOnConnectionFailure(true)
         .connectTimeout(5, TimeUnit.SECONDS)
         .readTimeout(10, TimeUnit.SECONDS)
@@ -294,8 +329,8 @@ class VideoCacheManager(
         .build()
 
     private val probeClient: OkHttpClient = videoHttpClient.newBuilder()
-        .connectTimeout(2000, TimeUnit.MILLISECONDS)
-        .readTimeout(2000, TimeUnit.MILLISECONDS)
+        .connectTimeout(3500, TimeUnit.MILLISECONDS)
+        .readTimeout(3500, TimeUnit.MILLISECONDS)
         .build()
 
     private val upstreamFactory = OkHttpDataSource.Factory(videoHttpClient)
@@ -322,6 +357,9 @@ class VideoCacheManager(
 
     fun buildProgressiveMediaSourceFactory(): MediaSource.Factory =
         ProgressiveMediaSource.Factory(cacheDataSourceFactory, leanExtractorsFactory)
+            .setLoadErrorHandlingPolicy(
+                ResilientLoadErrorHandlingPolicy { networkPolicy?.isOnline ?: true }
+            )
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val activePreloadJobs = ConcurrentHashMap<String, Job>()
@@ -332,6 +370,9 @@ class VideoCacheManager(
 
     @Volatile
     private var videoIndexPersistence: (suspend (EpisodeVideoIndex) -> Unit)? = null
+
+    @Volatile
+    private var mirrorRefreshCallback: (suspend (episodeKey: String) -> List<String>?)? = null
 
     val warmupPool: PlayerWarmupPool by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
         PlayerWarmupPool(appContext, buildProgressiveMediaSourceFactory())
@@ -344,9 +385,19 @@ class VideoCacheManager(
         mirrorHealthTracker = mirrorHealthTracker,
         cacheEvictor = cacheEvictor,
         lowRamDevice = isLowRamDevice,
+        networkPolicy = networkPolicy,
         onVideoIndexReady = { index ->
             recordVideoIndex(index)
             videoIndexPersistence?.invoke(index)
+        },
+        onMirrorsNeedRefresh = { episodeKey ->
+            mirrorRefreshCallback?.invoke(episodeKey)
+        },
+        onChunkCommitted = { bytesCommitted ->
+            if (bytesCachedSinceRecheck.addAndGet(bytesCommitted) >= STORAGE_RECHECK_INTERVAL_BYTES) {
+                bytesCachedSinceRecheck.set(0L)
+                recheckStorageHeadroom()
+            }
         }
     )
 
@@ -356,6 +407,43 @@ class VideoCacheManager(
 
     fun setVideoIndexPersistence(callback: suspend (EpisodeVideoIndex) -> Unit) {
         videoIndexPersistence = callback
+    }
+
+    fun setMirrorRefreshCallback(callback: suspend (episodeKey: String) -> List<String>?) {
+        mirrorRefreshCallback = callback
+    }
+
+    fun updateCacheLimit(limit: VideoCacheLimit) {
+        currentCacheLimit = limit
+        recheckStorageHeadroom()
+    }
+
+    fun recheckStorageHeadroom() {
+        runCatching {
+            val newMax = calculateVideoCacheMaxBytes(
+                usableSpaceBytes = appContext.cacheDir.usableSpace,
+                existingCacheBytes = cachedBytesSize(),
+                limit = currentCacheLimit,
+                osHeadroomBytes = TV_OS_HEADROOM_BYTES
+            )
+            cacheEvictor.updateMaxBytes(simpleCache, newMax)
+        }
+    }
+
+    fun maxCacheBytes(): Long = cacheEvictor.maxBytesLimit
+
+    fun evictIdleConnections() {
+        runCatching { videoHttpClient.connectionPool.evictAll() }
+    }
+
+    fun onNetworkRouteChanged(transition: NetworkTransition) {
+        evictIdleConnections()
+        if (transition.routeChanged || transition.cameOnline) {
+            mirrorHealthTracker.clearTransientCooldowns()
+            probeMetaByUrl.clear()
+            warmupPool.releaseAll()
+        }
+        chunkBooster.onNetworkRouteChanged()
     }
 
     fun hydrateVideoIndices(indices: List<EpisodeVideoIndex>) {
@@ -417,18 +505,39 @@ class VideoCacheManager(
     }
 
     fun buildFastLoadControl(): LoadControl {
-        val minBufMs = if (isLowRamDevice) 20_000 else 30_000
-        val maxBufMs = if (isLowRamDevice) 40_000 else 60_000
-        val backBufMs = if (isLowRamDevice) 10_000 else 15_000
-        val targetBytes = if (isLowRamDevice) 24 * 1024 * 1024 else 48 * 1024 * 1024
+        val maxHeapMb = Runtime.getRuntime().maxMemory() / (1024L * 1024L)
+        val minBufMs: Int
+        val maxBufMs: Int
+        val backBufMs: Int
+        val targetBytes: Int
+        when {
+            isLowRamDevice || maxHeapMb <= 256L -> {
+                minBufMs = 30_000
+                maxBufMs = 90_000
+                backBufMs = 20_000
+                targetBytes = 28 * 1024 * 1024
+            }
+            maxHeapMb <= 512L -> {
+                minBufMs = 45_000
+                maxBufMs = 150_000
+                backBufMs = 30_000
+                targetBytes = 64 * 1024 * 1024
+            }
+            else -> {
+                minBufMs = 60_000
+                maxBufMs = 180_000
+                backBufMs = 45_000
+                targetBytes = 96 * 1024 * 1024
+            }
+        }
 
         return DefaultLoadControl.Builder()
             .setAllocator(DefaultAllocator(true, 64 * 1024))
             .setBufferDurationsMs(
                 /* minBufferMs = */ minBufMs,
                 /* maxBufferMs = */ maxBufMs,
-                /* bufferForPlaybackMs = */ 200,
-                /* bufferForPlaybackAfterRebufferMs = */ 500
+                /* bufferForPlaybackMs = */ 150,
+                /* bufferForPlaybackAfterRebufferMs = */ 400
             )
             .setTargetBufferBytes(targetBytes)
             .setBackBuffer(backBufMs, true)
@@ -587,14 +696,18 @@ class VideoCacheManager(
                     mirrorHealthTracker.recordProbeSuccess(url, elapsedMs, totalLen)
                     meta
                 } else {
-                    mirrorHealthTracker.recordFailure(url)
+                    if (networkPolicy?.isInHandoffOrOffline != true) {
+                        mirrorHealthTracker.recordFailure(url)
+                    }
                     null
                 }
             }
         } catch (ce: CancellationException) {
             throw ce
         } catch (_: Exception) {
-            mirrorHealthTracker.recordFailure(url)
+            if (networkPolicy?.isInHandoffOrOffline != true) {
+                mirrorHealthTracker.recordFailure(url)
+            }
             null
         }
     }
@@ -817,10 +930,41 @@ class VideoCacheManager(
                     initialPositionMs = initialPositionMs,
                     initialDurationMs = initialDurationMs,
                     opEndMs = opEndMs,
-                    videoIndex = index
+                    videoIndex = index,
+                    episodeKey = episodeKey
                 )
             }
         }
+    }
+
+    fun isBoosterActiveFor(episodeKey: String?): Boolean =
+        chunkBooster.isActiveFor(episodeKey)
+
+    fun ensurePlaybackBoosterRunning(
+        activeUrl: String,
+        allSources: List<String>,
+        initialPositionMs: Long,
+        initialDurationMs: Long,
+        opEndMs: Long,
+        episodeKey: String? = null,
+        explicitCacheKey: String? = null
+    ) {
+        if (!episodeKey.isNullOrBlank() && isBoosterActiveFor(episodeKey)) return
+        startPlaybackBooster(
+            activeUrl = activeUrl,
+            allSources = allSources,
+            initialPositionMs = initialPositionMs,
+            initialDurationMs = initialDurationMs,
+            opEndMs = opEndMs,
+            episodeKey = episodeKey,
+            explicitCacheKey = explicitCacheKey
+        )
+    }
+
+    fun updateActiveBoosterMirrors(episodeKey: String, freshMirrors: List<String>) {
+        if (episodeKey.isBlank() || freshMirrors.isEmpty()) return
+        val ranked = mirrorHealthTracker.rankMirrors(freshMirrors)
+        chunkBooster.updateActiveMirrors(episodeKey, ranked)
     }
 
     fun updatePlaybackBoosterPosition(
@@ -845,6 +989,10 @@ class VideoCacheManager(
         if (!episodeKey.isNullOrBlank()) {
             warmupPool.releaseEpisode(episodeKey)
         }
+    }
+
+    fun trimBufferPoolOnly() {
+        chunkBooster.trimBuffers()
     }
 
     fun trimMemory() {
@@ -900,15 +1048,14 @@ class VideoCacheManager(
     }
 
     companion object {
-        const val CHUNK_SIZE_BYTES = 512L * 1024L
+        const val CHUNK_SIZE_BYTES = StreamingChunkBooster.CHUNK_SIZE_BYTES
         private const val CACHE_SINK_FRAGMENT_BYTES = 2L * 1024L * 1024L
         const val DEFAULT_PRELOAD_BYTES = 4L * 1024L * 1024L
         const val MIN_PLAYABLE_HOT_BYTES = 1536L * 1024L
-        private const val VIDEO_CACHE_BASE_BYTES = 512L * 1024L * 1024L
-        private const val VIDEO_CACHE_LARGE_BYTES = 1024L * 1024L * 1024L
-        private const val VIDEO_CACHE_XLARGE_BYTES = 2L * 1024L * 1024L * 1024L
-        private const val LARGE_DISK_THRESHOLD_BYTES = 4L * 1024L * 1024L * 1024L
-        private const val XLARGE_DISK_THRESHOLD_BYTES = 12L * 1024L * 1024L * 1024L
+        const val TV_OS_HEADROOM_BYTES = 1L * 1024L * 1024L * 1024L
+        const val MIN_SAFE_CACHE_BYTES = 512L * 1024L * 1024L
+        private const val STORAGE_RECHECK_INTERVAL_BYTES = 64L * 1024L * 1024L
+        private const val GB_BYTES = 1024L * 1024L * 1024L
         private const val DEFAULT_BUFFER_SIZE = 64 * 1024
         private const val MAX_PROBE_CACHE = 128
         private const val MAX_VIDEO_INDEX_CACHE = 160
@@ -924,13 +1071,54 @@ class VideoCacheManager(
             return fallbackUrl
         }
 
-        fun calculateVideoCacheMaxBytes(usableSpaceBytes: Long): Long {
-            val target = when {
-                usableSpaceBytes >= XLARGE_DISK_THRESHOLD_BYTES -> VIDEO_CACHE_XLARGE_BYTES
-                usableSpaceBytes >= LARGE_DISK_THRESHOLD_BYTES -> VIDEO_CACHE_LARGE_BYTES
-                else -> VIDEO_CACHE_BASE_BYTES
+        internal fun computeDirectoryBytesFast(dir: File): Long {
+            if (!dir.exists()) return 0L
+            var total = 0L
+            val stack = ArrayDeque<File>()
+            stack.addLast(dir)
+            while (stack.isNotEmpty()) {
+                val cur = stack.removeLast()
+                val children = cur.listFiles() ?: continue
+                for (child in children) {
+                    if (child.isDirectory) {
+                        stack.addLast(child)
+                    } else {
+                        total += child.length().coerceAtLeast(0L)
+                    }
+                }
             }
-            return minOf(target, usableSpaceBytes.coerceAtLeast(0L) / 4)
+            return total
+        }
+
+        /**
+         * Computes the effective video cache cap by adding existing cache bytes back into the
+         * storage pool (preventing cold-start self-shrinking) while strictly preserving
+         * [osHeadroomBytes] (`1.0 GB` on Android TV).
+         */
+        fun calculateVideoCacheMaxBytes(
+            usableSpaceBytes: Long,
+            existingCacheBytes: Long = 0L,
+            limit: VideoCacheLimit = VideoCacheLimit.AUTO,
+            osHeadroomBytes: Long = TV_OS_HEADROOM_BYTES
+        ): Long {
+            val effectivePool = usableSpaceBytes.coerceAtLeast(0L) + existingCacheBytes.coerceAtLeast(0L)
+            if (effectivePool <= osHeadroomBytes) {
+                return minOf(MIN_SAFE_CACHE_BYTES, effectivePool / 2L)
+                    .coerceAtLeast(128L * 1024L * 1024L)
+            }
+            val hardSafeMax = (effectivePool - osHeadroomBytes).coerceAtLeast(MIN_SAFE_CACHE_BYTES)
+            val requested = limit.fixedBytes ?: when {
+                effectivePool >= 24L * GB_BYTES -> 4L * GB_BYTES
+                effectivePool >= 10L * GB_BYTES -> 3L * GB_BYTES
+                effectivePool >= 4L * GB_BYTES -> 2L * GB_BYTES
+                else -> 1L * GB_BYTES
+            }
+            val autoRatioCap = if (limit == VideoCacheLimit.AUTO) {
+                (effectivePool * 45L) / 100L
+            } else {
+                hardSafeMax
+            }
+            return minOf(requested, hardSafeMax, autoRatioCap).coerceAtLeast(256L * 1024L * 1024L)
         }
 
         fun parseTotalLengthFromHeaders(

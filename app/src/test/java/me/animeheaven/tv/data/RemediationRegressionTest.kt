@@ -1,8 +1,10 @@
 package me.animeheaven.tv.data
 
+import me.animeheaven.tv.AppContainer
 import me.animeheaven.tv.data.cache.CacheSnapshotCodec
 import me.animeheaven.tv.data.cache.StreamingChunkBooster
 import me.animeheaven.tv.data.model.PreloadMode
+import me.animeheaven.tv.data.network.EpisodeSkipTimes
 import me.animeheaven.tv.data.network.SkipTimesClient
 import me.animeheaven.tv.data.network.resolvePreloadMode
 import org.junit.Assert.assertEquals
@@ -52,5 +54,13 @@ class RemediationRegressionTest {
         assertNull(CacheSnapshotCodec.decodeHomeFeed("""{"unknown":$nested}"""))
         assertNull(CacheSnapshotCodec.decodeHomeFeed("""{"unknown":0.}"""))
         assertNull(CacheSnapshotCodec.decodeHomeFeed("""{"seasonPath":"\u+123"}"""))
+    }
+
+    @Test
+    fun `episodeSkipTimes distinguishes transient failures and cache summary formats MB and GB`() {
+        assertFalse(EpisodeSkipTimes().failedTransiently)
+        assertTrue(EpisodeSkipTimes(failedTransiently = true).failedTransiently)
+        assertEquals("512 MB", AppContainer.formatBytesCompact(512L * 1024L * 1024L))
+        assertEquals("3.0 GB", AppContainer.formatBytesCompact(3L * 1024L * 1024L * 1024L))
     }
 }

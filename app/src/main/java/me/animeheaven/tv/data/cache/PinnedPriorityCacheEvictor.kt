@@ -12,15 +12,24 @@ import java.util.TreeSet
  * Two-tier Media3 [CacheEvictor] that protects preloaded hot-start, Continue Watching resume,
  * and Watch Next byte windows (Tier A, up to [protectedRatio] of [maxBytes]) from being evicted
  * by watched full-episode streaming history (Tier B).
+ *
+ * Maintains an O(1) keyed span index ([spansByKey]) and a true access-order LRU map of pinned
+ * keys so 2–8 GB video caches perform zero full-TreeSet scans on chunk commit or demotion.
  */
 @OptIn(UnstableApi::class)
 class PinnedPriorityCacheEvictor(
-    private val maxBytes: Long,
-    protectedRatio: Double = 0.40
+    maxBytes: Long,
+    protectedRatio: Double = 0.50
 ) : CacheEvictor {
 
-    private val protectedBudgetBytes: Long =
-        (maxBytes.coerceAtLeast(0L) * protectedRatio.coerceIn(0.1, 0.8)).toLong()
+    private val clampedProtectedRatio: Double = protectedRatio.coerceIn(0.1, 0.8)
+
+    @Volatile
+    private var currentMaxBytes: Long = maxBytes.coerceAtLeast(0L)
+
+    @Volatile
+    private var protectedBudgetBytes: Long =
+        (currentMaxBytes * clampedProtectedRatio).toLong()
 
     private val spanComparator = Comparator<CacheSpan> { lhs, rhs ->
         val d = lhs.lastTouchTimestamp - rhs.lastTouchTimestamp
@@ -30,10 +39,14 @@ class PinnedPriorityCacheEvictor(
     private val lock = Any()
     private val protectedSpans = TreeSet(spanComparator)
     private val evictableSpans = TreeSet(spanComparator)
-    private val hotRangesByKey = HashMap<String, MutableList<LongRange>>()
+    private val spansByKey = HashMap<String, MutableSet<CacheSpan>>()
+    private val hotRangesByKey = LinkedHashMap<String, MutableList<LongRange>>(128, 0.75f, true)
 
     private var protectedBytes: Long = 0L
     private var evictableBytes: Long = 0L
+
+    val maxBytesLimit: Long
+        get() = currentMaxBytes
 
     val totalTrackedBytes: Long
         get() = synchronized(lock) { protectedBytes + evictableBytes }
@@ -43,6 +56,19 @@ class PinnedPriorityCacheEvictor(
 
     val evictableTrackedBytes: Long
         get() = synchronized(lock) { evictableBytes }
+
+    fun updateMaxBytes(cache: Cache?, newMaxBytes: Long) {
+        val clamped = newMaxBytes.coerceAtLeast(0L)
+        val shouldEvict = synchronized(lock) {
+            val shrinking = clamped < currentMaxBytes
+            currentMaxBytes = clamped
+            protectedBudgetBytes = (clamped * clampedProtectedRatio).toLong()
+            shrinking || (protectedBytes + evictableBytes) > clamped
+        }
+        if (shouldEvict && cache != null) {
+            evictCache(cache, 0L)
+        }
+    }
 
     override fun requiresCacheSpanTouches(): Boolean = true
 
@@ -56,14 +82,13 @@ class PinnedPriorityCacheEvictor(
 
     override fun onSpanAdded(cache: Cache, span: CacheSpan) {
         synchronized(lock) {
-            if (isSpanProtectedLocked(span.key, span.position, span.length)) {
-                if (protectedSpans.add(span)) {
-                    protectedBytes += span.length
-                }
+            val added = if (isSpanProtectedLocked(span.key, span.position, span.length)) {
+                protectedSpans.add(span).also { if (it) protectedBytes += span.length }
             } else {
-                if (evictableSpans.add(span)) {
-                    evictableBytes += span.length
-                }
+                evictableSpans.add(span).also { if (it) evictableBytes += span.length }
+            }
+            if (added) {
+                spansByKey.getOrPut(span.key) { HashSet() }.add(span)
             }
         }
         evictCache(cache, 0L)
@@ -71,10 +96,22 @@ class PinnedPriorityCacheEvictor(
 
     override fun onSpanRemoved(cache: Cache, span: CacheSpan) {
         synchronized(lock) {
-            if (protectedSpans.remove(span)) {
-                protectedBytes = (protectedBytes - span.length).coerceAtLeast(0L)
-            } else if (evictableSpans.remove(span)) {
-                evictableBytes = (evictableBytes - span.length).coerceAtLeast(0L)
+            val removed = when {
+                protectedSpans.remove(span) -> {
+                    protectedBytes = (protectedBytes - span.length).coerceAtLeast(0L)
+                    true
+                }
+                evictableSpans.remove(span) -> {
+                    evictableBytes = (evictableBytes - span.length).coerceAtLeast(0L)
+                    true
+                }
+                else -> false
+            }
+            if (removed) {
+                spansByKey[span.key]?.let { set ->
+                    set.remove(span)
+                    if (set.isEmpty()) spansByKey.remove(span.key)
+                }
             }
         }
     }
@@ -104,12 +141,10 @@ class PinnedPriorityCacheEvictor(
                 if (oldestKey != null) unpinKeyLocked(oldestKey)
             }
 
-            // Promote any already-cached spans in evictableSpans that fall within the new range
-            val toPromote = evictableSpans.filter {
-                it.key == cacheKey && overlapsRange(it.position, it.length, newRange)
-            }
-            for (span in toPromote) {
-                if (evictableSpans.remove(span)) {
+            // O(1)-keyed lookup: promote only already-cached spans belonging to cacheKey
+            val keySpans = spansByKey[cacheKey] ?: return
+            for (span in keySpans) {
+                if (overlapsRange(span.position, span.length, newRange) && evictableSpans.remove(span)) {
                     evictableBytes = (evictableBytes - span.length).coerceAtLeast(0L)
                     if (protectedSpans.add(span)) {
                         protectedBytes += span.length
@@ -141,11 +176,9 @@ class PinnedPriorityCacheEvictor(
                     hotRangesByKey[cacheKey] = updated
                 }
             }
-            val toDemote = protectedSpans.filter {
-                it.key == cacheKey && (it.position + it.length) <= behindByteOffset
-            }
-            for (span in toDemote) {
-                if (protectedSpans.remove(span)) {
+            val keySpans = spansByKey[cacheKey] ?: return
+            for (span in keySpans) {
+                if ((span.position + span.length) <= behindByteOffset && protectedSpans.remove(span)) {
                     protectedBytes = (protectedBytes - span.length).coerceAtLeast(0L)
                     if (evictableSpans.add(span)) {
                         evictableBytes += span.length
@@ -177,8 +210,8 @@ class PinnedPriorityCacheEvictor(
 
     private fun unpinKeyLocked(cacheKey: String) {
         hotRangesByKey.remove(cacheKey)
-        val toDemote = protectedSpans.filter { it.key == cacheKey }
-        for (span in toDemote) {
+        val keySpans = spansByKey[cacheKey] ?: return
+        for (span in keySpans) {
             if (protectedSpans.remove(span)) {
                 protectedBytes = (protectedBytes - span.length).coerceAtLeast(0L)
                 if (evictableSpans.add(span)) {
@@ -202,12 +235,16 @@ class PinnedPriorityCacheEvictor(
     }
 
     private fun evictCache(cache: Cache, requiredSpace: Long) {
+        val maxIterations = synchronized(lock) {
+            maxOf(8192, (protectedSpans.size + evictableSpans.size) + 256)
+        }
         var safetyIterations = 0
-        while (safetyIterations < 4096) {
+        while (safetyIterations < maxIterations) {
             safetyIterations++
             val candidate: CacheSpan = synchronized(lock) {
                 val total = protectedBytes + evictableBytes
-                val overTotal = total + requiredSpace > maxBytes
+                val limit = currentMaxBytes
+                val overTotal = total + requiredSpace > limit
                 val overProtectedCap = protectedBytes > protectedBudgetBytes && overTotal
                 when {
                     !overTotal -> return
@@ -247,6 +284,6 @@ class PinnedPriorityCacheEvictor(
 
     companion object {
         private const val MAX_RANGES_PER_KEY = 6
-        private const val MAX_PINNED_KEYS = 96
+        private const val MAX_PINNED_KEYS = 160
     }
 }

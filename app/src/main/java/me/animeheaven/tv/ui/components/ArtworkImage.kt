@@ -8,6 +8,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -32,6 +33,7 @@ import coil3.request.allowRgb565
 import coil3.size.Precision
 import coil3.size.Scale
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.launch
 import me.animeheaven.tv.data.cache.ImageTargetSize
 import me.animeheaven.tv.data.model.AnimeArtwork
@@ -40,9 +42,12 @@ import me.animeheaven.tv.data.model.ArtworkPriority
 import me.animeheaven.tv.data.model.ArtworkSlot
 import me.animeheaven.tv.data.model.ArtworkSmartFit
 import me.animeheaven.tv.data.network.AnimeArtworkResolver
+import me.animeheaven.tv.data.network.NetworkPolicy
 import me.animeheaven.tv.ui.theme.LocalAhPalette
 
 val LocalArtworkResolver = staticCompositionLocalOf<AnimeArtworkResolver?> { null }
+val LocalNetworkPolicy = staticCompositionLocalOf<NetworkPolicy?> { null }
+private val NOOP_RECOVERY_TICK = MutableStateFlow(0)
 
 @Composable
 fun AhCoverImage(
@@ -56,8 +61,11 @@ fun AhCoverImage(
     nativeLandscapeFirst: Boolean = false
 ) {
     val resolver = LocalArtworkResolver.current
+    val networkPolicy = LocalNetworkPolicy.current
+    val onlineTick by (networkPolicy?.onlineRecoveryTick ?: NOOP_RECOVERY_TICK).collectAsStateWithLifecycle()
+
     var resolved by remember(artwork?.animeId, artwork?.title, resolver) { mutableStateOf(artwork?.let { resolver?.memory(it) }) }
-    LaunchedEffect(artwork, resolver, slot) {
+    LaunchedEffect(artwork, resolver, slot, onlineTick) {
         if (resolver == null || artwork == null) return@LaunchedEffect
         coroutineScope {
             launch {
@@ -75,9 +83,20 @@ fun AhCoverImage(
         (resolved ?: AnimeArtwork()).urls(slot, episodeNumber, url, nativeLandscapeFirst)
     }
     var candidateIndex by remember(candidates) { mutableIntStateOf(0) }
+    var exhaustedError by remember(candidates) { mutableStateOf(false) }
+    var retryNonce by remember(candidates) { mutableIntStateOf(0) }
+
+    LaunchedEffect(onlineTick) {
+        if (onlineTick > 0 && exhaustedError) {
+            exhaustedError = false
+            candidateIndex = 0
+            retryNonce++
+        }
+    }
+
     val candidate = candidates.getOrNull(candidateIndex)
     val context = LocalContext.current
-    val request = remember(candidate, targetSize, context) {
+    val request = remember(candidate, targetSize, context, retryNonce) {
         ImageRequest.Builder(context)
             .data(candidate)
             .size(targetSize.widthPx, targetSize.heightPx)
@@ -86,17 +105,24 @@ fun AhCoverImage(
             .allowRgb565(true)
             .build()
     }
-    val painter = rememberAsyncImagePainter(request, filterQuality = FilterQuality.Medium)
+    val painter = key(retryNonce) {
+        rememberAsyncImagePainter(request, filterQuality = FilterQuality.Medium)
+    }
     val state by painter.state.collectAsStateWithLifecycle()
     var displayed by remember(url, artwork?.animeId, targetSize) { mutableStateOf<AsyncImagePainter.State.Success?>(null) }
     LaunchedEffect(state, candidate, candidates) {
         when (val value = state) {
             is AsyncImagePainter.State.Success -> if (value.result.request.data == candidate) {
+                exhaustedError = false
                 displayed = value
                 AhImageLoadTracker.loadedCount.incrementAndGet()
             }
-            is AsyncImagePainter.State.Error -> if (value.result.request.data == candidate && candidateIndex < candidates.lastIndex) {
-                candidateIndex++
+            is AsyncImagePainter.State.Error -> if (value.result.request.data == candidate) {
+                if (candidateIndex < candidates.lastIndex) {
+                    candidateIndex++
+                } else {
+                    exhaustedError = true
+                }
             }
             else -> Unit
         }

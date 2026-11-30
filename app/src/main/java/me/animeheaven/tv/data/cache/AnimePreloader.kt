@@ -32,6 +32,7 @@ import me.animeheaven.tv.data.model.PreloadMode
 import me.animeheaven.tv.data.network.EpisodeSkipTimes
 import me.animeheaven.tv.data.network.NetworkPolicy
 import me.animeheaven.tv.data.network.NetworkPreconnector
+import me.animeheaven.tv.data.network.NetworkTransition
 import me.animeheaven.tv.data.network.SkipTimesClient
 import me.animeheaven.tv.data.network.SkipTimesParser
 import me.animeheaven.tv.data.repository.AnimeHeavenRepository
@@ -89,11 +90,18 @@ class AnimePreloader(
 
     private fun videoPreloadAllowed(): Boolean = networkPolicy?.shouldPreloadVideo() != false
 
+    private fun watchNextPreloadAllowed(): Boolean = networkPolicy?.shouldPreloadWatchNext() != false
+
     private inner class SpeculativeJobs {
-        fun launch(block: suspend CoroutineScope.() -> Unit): Job = synchronized(this@AnimePreloader) {
-            if (suspended || !preloadAllowed()) return@synchronized Job().apply { cancel() }
+        fun launch(
+            allowWatchNextOverride: Boolean = false,
+            block: suspend CoroutineScope.() -> Unit
+        ): Job = synchronized(this@AnimePreloader) {
+            val allowed = if (allowWatchNextOverride) (preloadAllowed() || watchNextPreloadAllowed()) else preloadAllowed()
+            if (suspended || !allowed) return@synchronized Job().apply { cancel() }
             workerScope.launch {
-                if (preloadAllowed()) block()
+                val stillAllowed = if (allowWatchNextOverride) (preloadAllowed() || watchNextPreloadAllowed()) else preloadAllowed()
+                if (stillAllowed) block()
             }
         }
     }
@@ -122,6 +130,13 @@ class AnimePreloader(
 
     @Volatile
     private var lastWarmedTopContinueKey: String? = null
+
+    @Volatile
+    private var activePlayerEpisodeKey: String? = null
+
+    fun setActivePlayerEpisodeKey(episodeKey: String?) {
+        activePlayerEpisodeKey = episodeKey?.takeIf { it.isNotBlank() }
+    }
 
     fun beginUserPriorityWork() {
         foregroundUserWorkCount.update { it + 1 }
@@ -171,6 +186,31 @@ class AnimePreloader(
         val feed = lastHomeFeed ?: return
         lastHomeEcosystemSignature = null
         preloadHomeEcosystem(feed, lastContinueItems)
+    }
+
+    /**
+     * Reacts to live Wi-Fi/Ethernet/Hotspot/VPN transitions:
+     * - Switching to metered (without the cellular override) cancels background speculative video
+     *   preloads immediately while leaving the active playing episode untouched.
+     * - Coming online or switching to unmetered resumes startup waves & CDN preconnects.
+     */
+    fun onNetworkTransition(transition: NetworkTransition) {
+        if (transition.becameMetered && networkPolicy?.allowLargeCellularBuffer() != true) {
+            synchronized(this) {
+                homeEcosystemJob?.cancel()
+                detailPreloadJob?.cancel()
+                focusPreloadJob?.cancel()
+                episodeFocusPreloadJob?.cancel()
+            }
+            runCatching {
+                videoCacheManagerProvider().cancelPreloadsExcept(activePlayerEpisodeKey)
+            }
+        }
+        if (transition.becameUnmetered || (transition.cameOnline && transition.snapshot.isOnline)) {
+            if (preloadAllowed()) {
+                onUnmeteredNetworkAvailable()
+            }
+        }
     }
 
     fun preloadImages(
@@ -698,7 +738,8 @@ class AnimePreloader(
     ) {
         if (nextEpisodeKey.isBlank()) return
         val bytes = networkPolicy?.nextEpisodeInitialBytes() ?: (6L * 1024L * 1024L)
-        scope.launch {
+        if (bytes <= 0L && !preloadAllowed()) return
+        scope.launch(allowWatchNextOverride = true) {
             val prepared = preloadEpisodeBundle(
                 episodeKey = nextEpisodeKey,
                 animeId = animeId,
@@ -706,7 +747,8 @@ class AnimePreloader(
                 episodeLabel = nextEpisodeLabel.orEmpty(),
                 videoBytes = bytes,
                 highPriority = true,
-                warmMediaSource = false
+                warmMediaSource = false,
+                allowWatchNextOverride = true
             )
             if (prepared != null) {
                 onPrepared?.invoke(prepared)
@@ -721,9 +763,9 @@ class AnimePreloader(
         nextEpisodeLabel: String? = null,
         onPrepared: ((PreparedEpisodeWarmup) -> Unit)? = null
     ) {
-        val targetBytes = networkPolicy?.nextEpisodeEscalatedBytes() ?: (20L * 1024L * 1024L)
+        val targetBytes = networkPolicy?.nextEpisodeEscalatedBytes() ?: (64L * 1024L * 1024L)
         if (nextEpisodeKey.isBlank() || targetBytes <= 0L) return
-        scope.launch {
+        scope.launch(allowWatchNextOverride = true) {
             val prepared = preloadEpisodeBundle(
                 episodeKey = nextEpisodeKey,
                 animeId = animeId,
@@ -731,7 +773,8 @@ class AnimePreloader(
                 episodeLabel = nextEpisodeLabel.orEmpty(),
                 videoBytes = targetBytes,
                 highPriority = true,
-                warmMediaSource = false
+                warmMediaSource = false,
+                allowWatchNextOverride = true
             )
             if (prepared != null) {
                 onPrepared?.invoke(prepared)
@@ -846,10 +889,13 @@ class AnimePreloader(
         estimatedDurationMs: Long = 0L,
         highPriority: Boolean = true,
         warmMediaSource: Boolean = false,
-        paced: Boolean = false
+        paced: Boolean = false,
+        allowWatchNextOverride: Boolean = false
     ): PreparedEpisodeWarmup? {
-        if (episodeKey.isBlank() || !preloadAllowed()) return null
-        val effectiveVideoBytes = if (videoPreloadAllowed()) videoBytes else 0L
+        val allowed = if (allowWatchNextOverride) (preloadAllowed() || watchNextPreloadAllowed()) else preloadAllowed()
+        if (episodeKey.isBlank() || !allowed) return null
+        val videoAllowed = if (allowWatchNextOverride) (videoPreloadAllowed() || watchNextPreloadAllowed()) else videoPreloadAllowed()
+        val effectiveVideoBytes = if (videoAllowed) videoBytes else 0L
         val alreadyWarmedBytes = warmedVideoBytesByEpisode[episodeKey] ?: 0L
         val firstEpisodeWarm = warmedEpisodeStreams.add(episodeKey)
         val needsMoreVideo = effectiveVideoBytes > alreadyWarmedBytes

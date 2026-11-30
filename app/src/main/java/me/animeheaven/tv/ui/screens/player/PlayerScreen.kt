@@ -1,6 +1,7 @@
 package me.animeheaven.tv.ui.screens.player
 
 import android.app.Activity
+import android.os.SystemClock
 import android.view.WindowManager
 import androidx.activity.compose.BackHandler
 import androidx.annotation.OptIn
@@ -46,7 +47,9 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.ExperimentalComposeUiApi
@@ -55,6 +58,7 @@ import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
@@ -80,17 +84,22 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.repeatOnLifecycle
 import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
 import androidx.media3.common.MediaItem
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
+import androidx.media3.datasource.HttpDataSource
 import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.SeekParameters
 import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.PlayerView
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import me.animeheaven.tv.data.cache.VideoCacheManager
 import me.animeheaven.tv.data.network.SkipSegment
 import me.animeheaven.tv.data.network.SkipSegmentType
@@ -132,6 +141,17 @@ private class PlaybackProgressState {
     var positionMs by mutableLongStateOf(0L)
     var durationMs by mutableLongStateOf(0L)
     var bufferedMs by mutableLongStateOf(0L)
+    var isScrubbing by mutableStateOf(false)
+}
+
+@OptIn(UnstableApi::class)
+private fun findInvalidResponseCodeException(error: Throwable?): HttpDataSource.InvalidResponseCodeException? {
+    var cur = error
+    repeat(8) {
+        if (cur is HttpDataSource.InvalidResponseCodeException) return cur
+        cur = cur?.cause ?: return null
+    }
+    return null
 }
 
 @OptIn(UnstableApi::class, ExperimentalComposeUiApi::class)
@@ -150,6 +170,9 @@ fun PlayerScreen(
     val lifecycleOwner = LocalLifecycleOwner.current
 
     val progressState = remember { PlaybackProgressState() }
+    val seekController = remember { SeekScrubController() }
+    val scrubScope = rememberCoroutineScope()
+    var seekCommitJob by remember { mutableStateOf<Job?>(null) }
 
     var isPlaying by remember { mutableStateOf(false) }
     var isBuffering by remember { mutableStateOf(true) }
@@ -159,8 +182,8 @@ fun PlayerScreen(
     var seekFeedback by remember { mutableStateOf<String?>(null) }
     var seekFeedbackNonce by remember { mutableIntStateOf(0) }
 
-    var resizeOption by remember { mutableStateOf(ResizeOption.FIT) }
-    var playbackSpeed by remember { mutableFloatStateOf(1.0f) }
+    var resizeOption by rememberSaveable { mutableStateOf(ResizeOption.FIT) }
+    var playbackSpeed by rememberSaveable { mutableFloatStateOf(1.0f) }
 
     var upNextSecondsLeft by remember { mutableIntStateOf(0) }
     var showUpNextOverlay by remember { mutableStateOf(false) }
@@ -198,19 +221,24 @@ fun PlayerScreen(
             .build()
             .apply {
                 pauseAtEndOfMediaItems = true
+                setSeekParameters(SeekParameters.CLOSEST_SYNC)
                 setPreloadConfiguration(ExoPlayer.PreloadConfiguration(15_000_000L))
             }
     }
-    var resumeOnStart by remember(exoPlayer) { mutableStateOf(false) }
+    var wasPlayingBeforeStop by remember(exoPlayer) { mutableStateOf(false) }
+    var stoppedAtMs by remember(exoPlayer) { mutableLongStateOf(0L) }
+    var networkGenAtStop by remember(exoPlayer) {
+        mutableLongStateOf(viewModel.networkPolicy?.currentGeneration ?: 0L)
+    }
 
     // Debounce buffering spinner by 220 ms when disk cache is already warm so sub-100ms
     // local codec init or gapless Watch Next transitions never flash a buffering screen.
     var showBufferingSpinner by remember { mutableStateOf(state.isLoading && !state.isDiskCacheWarm) }
-    LaunchedEffect(state.isLoading, isBuffering, state.errorMessage, state.isDiskCacheWarm) {
-        val rawBusy = state.errorMessage == null && (state.isLoading || isBuffering)
+    LaunchedEffect(state.isLoading, state.isReconnecting, isBuffering, state.errorMessage, state.isDiskCacheWarm) {
+        val rawBusy = state.errorMessage == null && (state.isLoading || state.isReconnecting || isBuffering)
         if (!rawBusy) {
             showBufferingSpinner = false
-        } else if (state.isDiskCacheWarm && !state.isLoading) {
+        } else if (state.isDiskCacheWarm && !state.isLoading && !state.isReconnecting) {
             delay(220L)
             showBufferingSpinner = true
         } else {
@@ -240,11 +268,53 @@ fun PlayerScreen(
         }
     }
 
+    fun resolvedDurationMs(): Long =
+        exoPlayer.duration.coerceAtLeast(progressState.durationMs).coerceAtLeast(latestState.initialDurationMs)
+
+    fun commitSeek(targetMs: Long) {
+        val dur = resolvedDurationMs()
+        val clamped = targetMs.coerceAtLeast(0L).let {
+            if (dur > 0L) it.coerceAtMost(dur) else it
+        }
+        seekController.markSeekCommitted(clamped, SystemClock.elapsedRealtime())
+        progressState.positionMs = clamped
+        progressState.isScrubbing = true
+        exoPlayer.seekTo(clamped)
+        viewModel.updateBoosterProgress(clamped, dur, clamped)
+    }
+
+    fun flushPendingSeekIfAny() {
+        val pending = seekController.pendingSeekTargetMs
+        if (seekCommitJob?.isActive == true && pending != null) {
+            seekCommitJob?.cancel()
+            seekCommitJob = null
+            commitSeek(pending)
+        }
+    }
+
+    fun resumePlaybackSafely() {
+        val snapshot = latestState
+        val url = snapshot.mirrorState.currentUrl
+        if (exoPlayer.playbackState == Player.STATE_IDLE || exoPlayer.playerError != null) {
+            exoPlayer.prepare()
+        }
+        if (url != null && snapshot.errorMessage == null) {
+            val pos = seekController.pendingSeekTargetMs ?: exoPlayer.currentPosition.coerceAtLeast(0L)
+            viewModel.ensureStreamingBoostRunning(
+                activeUrl = url,
+                activeCacheKey = snapshot.activeCacheKey ?: url,
+                positionMs = pos,
+                durationMs = resolvedDurationMs()
+            )
+        }
+        exoPlayer.play()
+    }
+
     fun saveCurrentProgress() {
         val item = exoPlayer.currentMediaItem ?: return
         if (item.mediaId != latestState.stream?.episodeKey) return
-        viewModel.persistProgress(exoPlayer.currentPosition.coerceAtLeast(0L),
-            exoPlayer.duration.coerceAtLeast(progressState.durationMs))
+        val pos = seekController.pendingSeekTargetMs ?: exoPlayer.currentPosition.coerceAtLeast(0L)
+        viewModel.persistProgress(pos, resolvedDurationMs())
     }
 
     fun handleEpisodeEnded() {
@@ -266,6 +336,10 @@ fun PlayerScreen(
     }
 
     fun switchToEpisodeInstant(nextKey: String) {
+        seekCommitJob?.cancel()
+        seekCommitJob = null
+        seekController.resetAll()
+        progressState.isScrubbing = false
         showUpNextOverlay = false
         activeSkipSegment = null
         val curIndex = exoPlayer.currentMediaItemIndex
@@ -336,7 +410,14 @@ fun PlayerScreen(
             }
 
             override fun onPlayerError(error: PlaybackException) {
-                viewModel.onMirrorPlaybackError(exoPlayer.currentPosition.coerceAtLeast(0L))
+                val httpErr = findInvalidResponseCodeException(error)
+                val isExpiredToken = httpErr?.responseCode in setOf(401, 403, 410)
+                val pos = seekController.pendingSeekTargetMs ?: exoPlayer.currentPosition.coerceAtLeast(0L)
+                viewModel.onMirrorPlaybackError(
+                    currentPositionMs = pos,
+                    errorCode = error.errorCode,
+                    isHttpAuthOrExpired = isExpiredToken
+                )
             }
 
             override fun onPositionDiscontinuity(
@@ -344,15 +425,23 @@ fun PlayerScreen(
                 newPosition: Player.PositionInfo,
                 reason: Int
             ) {
-                val curDur = exoPlayer.duration.coerceAtLeast(progressState.durationMs)
-                viewModel.updateBoosterProgress(
-                    newPosition.positionMs.coerceAtLeast(0L),
-                    curDur
+                val curDur = resolvedDurationMs()
+                val newPos = newPosition.positionMs.coerceAtLeast(0L)
+                val effectivePos = seekController.resolvePolledPosition(
+                    playerPositionMs = newPos,
+                    isBuffering = latestIsBuffering,
+                    isDebouncePending = seekCommitJob?.isActive == true,
+                    nowElapsedMs = SystemClock.elapsedRealtime()
                 )
+                progressState.positionMs = effectivePos
+                progressState.isScrubbing = seekController.pendingSeekTargetMs != null || seekCommitJob?.isActive == true
+                viewModel.updateBoosterProgress(effectivePos, curDur)
             }
         }
         exoPlayer.addListener(playerListener)
         onDispose {
+            seekCommitJob?.cancel()
+            seekCommitJob = null
             exoPlayer.removeListener(playerListener)
             saveCurrentProgress()
             viewModel.stopStreamingBoost()
@@ -360,24 +449,61 @@ fun PlayerScreen(
         }
     }
 
-    DisposableEffect(lifecycleOwner, exoPlayer) {
+    DisposableEffect(lifecycleOwner, exoPlayer, view) {
+        val window = (context as? Activity)?.window
+        val insetsController = window?.let { WindowCompat.getInsetsController(it, view) }
         val lifecycleObserver = LifecycleEventObserver { _, event ->
-            if (event == Lifecycle.Event.ON_STOP) {
-                resumeOnStart = exoPlayer.playWhenReady
-                viewModel.stopStreamingBoost()
-                saveCurrentProgress()
-                exoPlayer.pause()
-            } else if (event == Lifecycle.Event.ON_START && resumeOnStart) {
-                resumeOnStart = false
-                val snapshot = latestState
-                val url = snapshot.mirrorState.currentUrl
-                if (url != null && snapshot.errorMessage == null &&
-                    exoPlayer.currentMediaItem?.mediaId == snapshot.stream?.episodeKey
-                ) {
-                    exoPlayer.play()
-                    viewModel.startStreamingBoost(url, snapshot.activeCacheKey ?: url,
-                        exoPlayer.currentPosition, exoPlayer.duration)
+            when (event) {
+                Lifecycle.Event.ON_STOP -> {
+                    flushPendingSeekIfAny()
+                    wasPlayingBeforeStop = exoPlayer.playWhenReady
+                    stoppedAtMs = System.currentTimeMillis()
+                    networkGenAtStop = viewModel.networkPolicy?.currentGeneration ?: 0L
+                    viewModel.stopStreamingBoost()
+                    saveCurrentProgress()
+                    exoPlayer.pause()
                 }
+                Lifecycle.Event.ON_START -> {
+                    val shouldResume = wasPlayingBeforeStop
+                    wasPlayingBeforeStop = false
+                    val elapsedBgMs = if (stoppedAtMs > 0L) {
+                        (System.currentTimeMillis() - stoppedAtMs).coerceAtLeast(0L)
+                    } else {
+                        0L
+                    }
+                    stoppedAtMs = 0L
+                    val currentNetGen = viewModel.networkPolicy?.currentGeneration ?: 0L
+                    val routeChanged = networkGenAtStop != currentNetGen
+                    val snapshot = latestState
+                    val url = snapshot.mirrorState.currentUrl
+                    val pos = (seekController.pendingSeekTargetMs ?: exoPlayer.currentPosition).coerceAtLeast(0L)
+                    val dur = resolvedDurationMs()
+
+                    if (snapshot.errorMessage != null || snapshot.isReconnecting) {
+                        viewModel.recoverOnForegroundReturn(pos, routeChanged, elapsedBgMs)
+                    } else if (url != null && exoPlayer.currentMediaItem?.mediaId == snapshot.stream?.episodeKey) {
+                        if (exoPlayer.playbackState == Player.STATE_IDLE || exoPlayer.playerError != null) {
+                            exoPlayer.prepare()
+                        }
+                        // Always restart StreamingChunkBooster on foreground return (even when paused)
+                        viewModel.startStreamingBoost(
+                            activeUrl = url,
+                            activeCacheKey = snapshot.activeCacheKey ?: url,
+                            initialPositionMs = pos,
+                            initialDurationMs = dur
+                        )
+                        if (routeChanged || elapsedBgMs >= PlayerViewModel.FOREGROUND_STALE_REFRESH_MS) {
+                            viewModel.recoverOnForegroundReturn(pos, routeChanged, elapsedBgMs)
+                        }
+                        if (shouldResume) {
+                            exoPlayer.play()
+                        }
+                    }
+                }
+                Lifecycle.Event.ON_RESUME -> {
+                    insetsController?.hide(WindowInsetsCompat.Type.systemBars())
+                }
+                else -> Unit
             }
         }
         lifecycleOwner.lifecycle.addObserver(lifecycleObserver)
@@ -385,23 +511,44 @@ fun PlayerScreen(
         onDispose { lifecycleOwner.lifecycle.removeObserver(lifecycleObserver) }
     }
 
-    // Load active mirror URL into ExoPlayer with shared episode cache key, PreloadMediaSource handoff & direct resume
+    // Load active mirror URL into ExoPlayer with shared episode cache key, PreloadMediaSource handoff & direct resume.
+    // Non-destructive on state.isReconnecting: only clearMediaItems() when a fatal errorMessage is set.
+    var lastLoadedReloadNonce by remember(exoPlayer) { mutableIntStateOf(-1) }
     val activeUrl = state.mirrorState.currentUrl
     val activeCacheKey = state.activeCacheKey ?: activeUrl
     val episodeKey = state.stream?.episodeKey
-    LaunchedEffect(exoPlayer, lifecycleOwner, activeUrl, episodeKey, state.errorMessage) {
-        if (state.errorMessage != null || activeUrl.isNullOrBlank() || activeCacheKey.isNullOrBlank() || episodeKey == null) {
+    LaunchedEffect(exoPlayer, lifecycleOwner, activeUrl, episodeKey, state.errorMessage, state.reloadNonce) {
+        if (state.errorMessage != null) {
+            seekCommitJob?.cancel()
+            seekCommitJob = null
+            seekController.resetAll()
+            progressState.isScrubbing = false
             exoPlayer.pause()
             exoPlayer.clearMediaItems()
+        } else if (activeUrl.isNullOrBlank() || activeCacheKey.isNullOrBlank() || episodeKey == null) {
+            if (!state.isReconnecting) {
+                exoPlayer.pause()
+                exoPlayer.clearMediaItems()
+            }
         } else {
             videoCacheManager.cancelPreloadsExcept(setOfNotNull(episodeKey, state.stream?.nextEpisodeKey))
             // If already switched gaplessly via exoPlayer.seekTo(nextIndex), do NOT re-prepare!
             val currentItem = exoPlayer.currentMediaItem
-            if (currentItem?.mediaId == episodeKey &&
-                currentItem.localConfiguration?.uri?.toString() == activeUrl
+            val forcedReload = lastLoadedReloadNonce != -1 && state.reloadNonce != lastLoadedReloadNonce
+            if (!forcedReload &&
+                currentItem?.mediaId == episodeKey &&
+                currentItem.localConfiguration?.uri?.toString() == activeUrl &&
+                exoPlayer.playbackState != Player.STATE_IDLE &&
+                exoPlayer.playerError == null
             ) {
+                lastLoadedReloadNonce = state.reloadNonce
                 return@LaunchedEffect
             }
+            lastLoadedReloadNonce = state.reloadNonce
+            seekCommitJob?.cancel()
+            seekCommitJob = null
+            seekController.resetAll()
+            progressState.isScrubbing = false
             showUpNextOverlay = false
             activeSkipSegment = null
             isBuffering = true
@@ -429,7 +576,7 @@ fun PlayerScreen(
             exoPlayer.setPlaybackSpeed(playbackSpeed)
             val started = lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)
             exoPlayer.playWhenReady = started
-            resumeOnStart = !started
+            wasPlayingBeforeStop = !started
             if (started) viewModel.startStreamingBoost(
                 activeUrl = activeUrl,
                 activeCacheKey = activeCacheKey,
@@ -464,90 +611,110 @@ fun PlayerScreen(
         exoPlayer.addMediaItem(nextIndex, nextMediaItem)
     }
 
-    // Single lightweight 500ms polling loop: updates isolated PlaybackProgressState, booster,
-    // Skip OP/ED trigger evaluation (0 LaunchedEffect churn!), stall watchdog, and 15s Room save.
-    LaunchedEffect(exoPlayer, episodeKey) {
-        var tick = 0
-        var continuousBufferingMs = 0L
-        while (true) {
-            delay(500L)
-            val pos = exoPlayer.currentPosition.coerceAtLeast(0L)
-            val dur = exoPlayer.duration
-            val resolvedDur = if (dur > 0L) dur else progressState.durationMs
-            val buf = exoPlayer.bufferedPosition.coerceAtLeast(0L)
+    // Single lightweight 500ms polling loop paused automatically while backgrounded via repeatOnLifecycle(STARTED):
+    // updates isolated PlaybackProgressState (with zero snap-back during seeks), booster, Skip OP/ED, stall watchdog, and 15s Room save.
+    LaunchedEffect(exoPlayer, episodeKey, lifecycleOwner) {
+        lifecycleOwner.repeatOnLifecycle(Lifecycle.State.STARTED) {
+            var tick = 0
+            var continuousBufferingMs = 0L
+            while (true) {
+                delay(500L)
+                val rawPos = exoPlayer.currentPosition.coerceAtLeast(0L)
+                val dur = exoPlayer.duration
+                val resolvedDur = if (dur > 0L) dur else progressState.durationMs
+                val buf = exoPlayer.bufferedPosition.coerceAtLeast(0L)
 
-            progressState.positionMs = pos
-            if (dur > 0L) progressState.durationMs = dur
-            progressState.bufferedMs = buf
+                val debouncePending = seekCommitJob?.isActive == true
+                val pos = seekController.resolvePolledPosition(
+                    playerPositionMs = rawPos,
+                    isBuffering = latestIsBuffering,
+                    isDebouncePending = debouncePending,
+                    nowElapsedMs = SystemClock.elapsedRealtime()
+                )
 
-            viewModel.updateBoosterProgress(pos, resolvedDur, buf)
-            val playingNow = exoPlayer.isPlaying
-            if (playingNow && (buf - pos) >= 15_000L) {
-                viewModel.onPlaybackHealthyBufferAhead()
-            }
-            if (latestIsBuffering && exoPlayer.playWhenReady && !latestShowUpNext && (buf - pos) < 1_500L) {
-                continuousBufferingMs += 500L
-                if (continuousBufferingMs >= 15_000L) {
-                    continuousBufferingMs = 0L
-                    viewModel.onBufferingStallDetected(pos)
+                progressState.positionMs = pos
+                progressState.isScrubbing = debouncePending || seekController.pendingSeekTargetMs != null
+                if (dur > 0L) progressState.durationMs = dur
+                progressState.bufferedMs = buf
+
+                viewModel.updateBoosterProgress(pos, resolvedDur, buf)
+                val playingNow = exoPlayer.isPlaying
+                val reachedSixtyPercent = resolvedDur > 0L && (pos * 100L) >= (resolvedDur * 60L)
+                if (playingNow && ((buf - pos) >= 45_000L || reachedSixtyPercent)) {
+                    viewModel.onPlaybackHealthyBufferAhead()
                 }
-            } else {
-                continuousBufferingMs = 0L
-            }
-
-            // Evaluate Skip OP / Skip ED triggers directly here without restarting Compose effects
-            val curSegment = activeSkipSegment
-            if (curSegment != null) {
-                if (latestHudVisible ||
-                    latestShowUpNext ||
-                    !SkipPromptLogic.isStillInSegmentWindow(pos, resolvedDur, curSegment)
-                ) {
-                    activeSkipSegment = null
-                }
-            } else {
-                val curState = latestState
-                val curSettings = latestSettings
-                if (curSettings.skipPromptEnabled &&
-                    curState.skipTimesResolved &&
-                    playingNow &&
-                    !latestHudVisible &&
+                if (latestIsBuffering &&
+                    exoPlayer.playWhenReady &&
                     !latestShowUpNext &&
-                    resolvedDur > 0L
+                    !latestState.isReconnecting &&
+                    !debouncePending &&
+                    (buf - pos) < 1_500L
                 ) {
-                    val allowFallbackOp = curState.initialResumePositionMs < FALLBACK_OP_TRIGGER_END_MS
-                    val candidates = SkipPromptLogic.resolveCandidateSegments(
-                        exactSkipTimes = curState.skipTimes,
-                        durationMs = resolvedDur,
-                        skipOpFallbackSeconds = curSettings.skipOpSeconds,
-                        allowFallbackOp = allowFallbackOp
-                    )
-                    val triggered = SkipPromptLogic.findTriggerableSegment(
-                        positionMs = pos,
-                        durationMs = resolvedDur,
-                        segments = candidates,
-                        handledTypes = handledSkipTypes
-                    )
-                    if (triggered != null) {
-                        handledSkipTypes.add(triggered.type)
-                        activeSkipSegment = triggered
+                    continuousBufferingMs += 500L
+                    if (continuousBufferingMs >= 15_000L) {
+                        continuousBufferingMs = 0L
+                        viewModel.onBufferingStallDetected(pos)
+                    }
+                } else {
+                    continuousBufferingMs = 0L
+                }
+
+                // Evaluate Skip OP / Skip ED triggers directly here without restarting Compose effects
+                val curSegment = activeSkipSegment
+                if (curSegment != null) {
+                    if (latestHudVisible ||
+                        latestShowUpNext ||
+                        !SkipPromptLogic.isStillInSegmentWindow(pos, resolvedDur, curSegment)
+                    ) {
+                        activeSkipSegment = null
+                    }
+                } else {
+                    val curState = latestState
+                    val curSettings = latestSettings
+                    if (curSettings.skipPromptEnabled &&
+                        curState.skipTimesResolved &&
+                        playingNow &&
+                        !latestHudVisible &&
+                        !latestShowUpNext &&
+                        resolvedDur > 0L
+                    ) {
+                        val allowFallbackOp = curState.initialResumePositionMs < FALLBACK_OP_TRIGGER_END_MS
+                        val candidates = SkipPromptLogic.resolveCandidateSegments(
+                            exactSkipTimes = curState.skipTimes,
+                            durationMs = resolvedDur,
+                            skipOpFallbackSeconds = curSettings.skipOpSeconds,
+                            allowFallbackOp = allowFallbackOp
+                        )
+                        val triggered = SkipPromptLogic.findTriggerableSegment(
+                            positionMs = pos,
+                            durationMs = resolvedDur,
+                            segments = candidates,
+                            handledTypes = handledSkipTypes
+                        )
+                        if (triggered != null) {
+                            handledSkipTypes.add(triggered.type)
+                            activeSkipSegment = triggered
+                        }
                     }
                 }
-            }
 
-            tick++
-            // Persist progress every 15s during active playback (also saved on pause/stop/dispose)
-            if (tick % 30 == 0 && playingNow && resolvedDur > 0L) {
-                viewModel.persistProgress(pos, resolvedDur)
+                tick++
+                // Persist progress every 15s during active playback (also saved on pause/stop/dispose)
+                if (tick % 30 == 0 && playingNow && resolvedDur > 0L) {
+                    viewModel.persistProgress(pos, resolvedDur)
+                }
             }
         }
     }
 
-    // Auto-hide HUD after 4.5s while playing
-    LaunchedEffect(hudVisible, isPlaying, hudInteractionNonce, showUpNextOverlay) {
-        if (hudVisible && isPlaying && !showUpNextOverlay) {
+    // Auto-hide HUD after 4.5s while playing (stays visible while user is actively scrubbing)
+    LaunchedEffect(hudVisible, isPlaying, hudInteractionNonce, showUpNextOverlay, progressState.isScrubbing) {
+        if (hudVisible && isPlaying && !showUpNextOverlay && !progressState.isScrubbing) {
             delay(4500L)
-            hudVisible = false
-            runCatching { surfaceFocusRequester.requestFocus() }
+            if (seekCommitJob?.isActive != true && seekController.pendingSeekTargetMs == null) {
+                hudVisible = false
+                runCatching { surfaceFocusRequester.requestFocus() }
+            }
         }
     }
 
@@ -579,28 +746,41 @@ fun PlayerScreen(
         }
     }
 
-    // Clear seek badge after 1.2s
+    // Clear seek badge & reset scrubbing accumulator after 1.2s of inactivity
     LaunchedEffect(seekFeedbackNonce) {
         if (seekFeedback != null) {
             delay(1200L)
             seekFeedback = null
+            seekController.resetAccumulation()
         }
     }
 
-    fun triggerSeek(deltaMs: Long, label: String) {
-        val dur = exoPlayer.duration.coerceAtLeast(progressState.durationMs)
-        val target = (exoPlayer.currentPosition + deltaMs).coerceAtLeast(0L).let {
-            if (dur > 0L) it.coerceAtMost(dur) else it
-        }
-        exoPlayer.seekTo(target)
-        progressState.positionMs = target
-        seekFeedback = label
+    fun triggerSeek(deltaMs: Long, accelerateOnHold: Boolean = true) {
+        val dur = resolvedDurationMs()
+        val step = seekController.stepSeek(
+            currentPlayerPositionMs = exoPlayer.currentPosition.coerceAtLeast(0L),
+            durationMs = dur,
+            rawDeltaMs = deltaMs,
+            nowElapsedMs = SystemClock.elapsedRealtime(),
+            accelerateOnHold = accelerateOnHold
+        )
+        progressState.positionMs = step.targetPositionMs
+        progressState.isScrubbing = true
+        seekFeedback = step.feedbackLabel
         seekFeedbackNonce++
         hudInteractionNonce++
+        seekCommitJob?.cancel()
+        seekCommitJob = scrubScope.launch {
+            delay(SeekScrubController.DEBOUNCE_COMMIT_MS)
+            commitSeek(step.targetPositionMs)
+        }
     }
 
     fun executeSkipAction(action: SkipAction) {
-        val dur = exoPlayer.duration.coerceAtLeast(progressState.durationMs)
+        seekCommitJob?.cancel()
+        seekCommitJob = null
+        seekController.resetAccumulation()
+        val dur = resolvedDurationMs()
         if (action.kind == SkipActionKind.NEXT_EPISODE) {
             val nextKey = latestState.stream?.nextEpisodeKey
             if (!nextKey.isNullOrBlank()) {
@@ -618,18 +798,15 @@ fun PlayerScreen(
         val target = action.targetPositionMs.coerceAtLeast(0L).let {
             if (dur > 0L) it.coerceAtMost(dur) else it
         }
-        exoPlayer.seekTo(target)
-        progressState.positionMs = target
+        commitSeek(target)
         seekFeedback = action.feedbackLabel
         seekFeedbackNonce++
         hudInteractionNonce++
     }
 
     fun exitPlayer() {
-        viewModel.persistProgress(
-            positionMs = exoPlayer.currentPosition.coerceAtLeast(0L),
-            durationMs = exoPlayer.duration.coerceAtLeast(progressState.durationMs)
-        )
+        flushPendingSeekIfAny()
+        saveCurrentProgress()
         onBack()
     }
 
@@ -652,13 +829,13 @@ fun PlayerScreen(
                 if (state.errorMessage != null || keyEvent.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
                 when (keyEvent.key) {
                     Key.MediaPlayPause -> {
-                        if (exoPlayer.isPlaying) exoPlayer.pause() else exoPlayer.play()
+                        if (exoPlayer.isPlaying) exoPlayer.pause() else resumePlaybackSafely()
                         hudVisible = true
                         hudInteractionNonce++
                         true
                     }
                     Key.MediaPlay -> {
-                        exoPlayer.play()
+                        resumePlaybackSafely()
                         hudInteractionNonce++
                         true
                     }
@@ -669,16 +846,16 @@ fun PlayerScreen(
                         true
                     }
                     Key.MediaRewind -> {
-                        triggerSeek(-10_000L, "-10s")
+                        triggerSeek(-10_000L)
                         true
                     }
                     Key.MediaFastForward -> {
-                        triggerSeek(+10_000L, "+10s")
+                        triggerSeek(+10_000L)
                         true
                     }
                     Key.DirectionLeft -> {
                         if (!hudVisible && !showUpNextOverlay) {
-                            triggerSeek(-10_000L, "-10s")
+                            triggerSeek(-10_000L)
                             true
                         } else {
                             hudInteractionNonce++
@@ -687,7 +864,7 @@ fun PlayerScreen(
                     }
                     Key.DirectionRight -> {
                         if (!hudVisible && !showUpNextOverlay) {
-                            triggerSeek(+10_000L, "+10s")
+                            triggerSeek(+10_000L)
                             true
                         } else {
                             hudInteractionNonce++
@@ -752,23 +929,39 @@ fun PlayerScreen(
             modifier = Modifier.fillMaxSize()
         )
 
-        // Loading / Buffering Spinner (220ms anti-flicker debounce when disk cache is warm)
+        // Loading / Buffering / Non-Destructive Reconnecting Spinner & Pill
         if (showBufferingSpinner) {
             Column(
                 modifier = Modifier.align(Alignment.Center),
-                horizontalAlignment = Alignment.CenterHorizontally
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
                 CircularProgressIndicator(color = palette.crimson)
-                Spacer(modifier = Modifier.height(10.dp))
-                Text(
-                    text = if (state.isLoading) {
-                        "Resolving stream..."
-                    } else {
-                        "Buffering Mirror ${state.mirrorState.displayIndex}/${state.mirrorState.totalCount}..."
-                    },
-                    color = Color.White,
-                    fontSize = 15.sp
-                )
+                if (state.isReconnecting) {
+                    Box(
+                        modifier = Modifier
+                            .background(Color(0xD9121212), AhShape20)
+                            .border(1.5.dp, palette.crimson, AhShape20)
+                            .padding(horizontal = 18.dp, vertical = 8.dp)
+                    ) {
+                        Text(
+                            text = state.statusBanner ?: "Reconnecting…",
+                            color = Color.White,
+                            fontSize = 15.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
+                } else {
+                    Text(
+                        text = if (state.isLoading) {
+                            "Resolving stream..."
+                        } else {
+                            "Buffering Mirror ${state.mirrorState.displayIndex}/${state.mirrorState.totalCount}..."
+                        },
+                        color = Color.White,
+                        fontSize = 15.sp
+                    )
+                }
             }
         }
 
@@ -925,7 +1118,7 @@ fun PlayerScreen(
                         HudActionButton(
                             icon = AhIcons.Replay10,
                             label = "-10s",
-                            onClick = { triggerSeek(-10_000L, "-10s") }
+                            onClick = { triggerSeek(-10_000L) }
                         )
                         Spacer(modifier = Modifier.width(8.dp))
                         HudActionButton(
@@ -934,7 +1127,7 @@ fun PlayerScreen(
                             isPrimary = true,
                             modifier = Modifier.focusRequester(playPauseFocusRequester),
                             onClick = {
-                                if (exoPlayer.isPlaying) exoPlayer.pause() else exoPlayer.play()
+                                if (exoPlayer.isPlaying) exoPlayer.pause() else resumePlaybackSafely()
                                 hudInteractionNonce++
                             }
                         )
@@ -942,7 +1135,7 @@ fun PlayerScreen(
                         HudActionButton(
                             icon = AhIcons.FastForward,
                             label = "+10s",
-                            onClick = { triggerSeek(+10_000L, "+10s") }
+                            onClick = { triggerSeek(+10_000L) }
                         )
                         Spacer(modifier = Modifier.width(8.dp))
                         HudActionButton(
@@ -1105,6 +1298,7 @@ private fun PlayerSeekSection(
     accentColor: Color,
     secondaryTextColor: Color
 ) {
+    val isScrubbing = progressState.isScrubbing
     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
         Row(
             modifier = Modifier.fillMaxWidth(),
@@ -1112,9 +1306,9 @@ private fun PlayerSeekSection(
         ) {
             Text(
                 text = formatDurationMs(progressState.positionMs),
-                color = Color.White,
+                color = if (isScrubbing) accentColor else Color.White,
                 fontSize = 14.sp,
-                fontWeight = FontWeight.SemiBold
+                fontWeight = if (isScrubbing) FontWeight.ExtraBold else FontWeight.SemiBold
             )
             if (seekFeedback != null) {
                 Text(
@@ -1134,27 +1328,42 @@ private fun PlayerSeekSection(
         Canvas(
             modifier = Modifier
                 .fillMaxWidth()
-                .height(8.dp)
+                .height(if (isScrubbing) 14.dp else 10.dp)
         ) {
-            val corner = CornerRadius(4.dp.toPx(), 4.dp.toPx())
+            val barHeight = (if (isScrubbing) 8.dp else 6.dp).toPx()
+            val barTop = (size.height - barHeight) / 2f
+            val corner = CornerRadius(barHeight / 2f, barHeight / 2f)
             val safeDuration = progressState.durationMs.coerceAtLeast(1L).toFloat()
             val bufferFrac = (progressState.bufferedMs.toFloat() / safeDuration).coerceIn(0f, 1f)
             val progressFrac = (progressState.positionMs.toFloat() / safeDuration).coerceIn(0f, 1f)
 
-            drawRoundRect(color = SEEK_TRACK_BG, cornerRadius = corner)
+            drawRoundRect(
+                color = SEEK_TRACK_BG,
+                topLeft = Offset(0f, barTop),
+                size = Size(size.width, barHeight),
+                cornerRadius = corner
+            )
             if (bufferFrac > 0f) {
                 drawRoundRect(
                     color = SEEK_BUFFER_COLOR,
-                    size = Size(size.width * bufferFrac, size.height),
+                    topLeft = Offset(0f, barTop),
+                    size = Size(size.width * bufferFrac, barHeight),
                     cornerRadius = corner
                 )
             }
             if (progressFrac > 0f) {
                 drawRoundRect(
                     color = accentColor,
-                    size = Size(size.width * progressFrac, size.height),
+                    topLeft = Offset(0f, barTop),
+                    size = Size(size.width * progressFrac, barHeight),
                     cornerRadius = corner
                 )
+            }
+            if (isScrubbing) {
+                val thumbX = (size.width * progressFrac).coerceIn(barHeight, (size.width - barHeight).coerceAtLeast(barHeight))
+                val center = Offset(thumbX, size.height / 2f)
+                drawCircle(color = Color.White, radius = 7.dp.toPx(), center = center)
+                drawCircle(color = accentColor, radius = 4.5.dp.toPx(), center = center)
             }
         }
     }

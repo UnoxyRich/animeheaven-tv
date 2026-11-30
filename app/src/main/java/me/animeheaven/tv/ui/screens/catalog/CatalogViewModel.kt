@@ -17,6 +17,7 @@ import me.animeheaven.tv.data.cache.AnimePreloader
 import me.animeheaven.tv.data.local.AppSettingsStore
 import me.animeheaven.tv.data.model.AnimeCard
 import me.animeheaven.tv.data.model.FeedViewMode
+import me.animeheaven.tv.data.network.NetworkPolicy
 import me.animeheaven.tv.data.repository.AnimeHeavenRepository
 import me.animeheaven.tv.data.repository.CachedResource
 
@@ -53,7 +54,8 @@ class CatalogViewModel(
     val kind: CatalogKind,
     val param: String,
     initialTitle: String,
-    private val preloader: AnimePreloader? = null
+    private val preloader: AnimePreloader? = null,
+    private val networkPolicy: NetworkPolicy? = null
 ) : ViewModel() {
 
     private val baseState = MutableStateFlow(
@@ -98,6 +100,18 @@ class CatalogViewModel(
         if (repository.seasonHeader.value == null) {
             viewModelScope.launch {
                 runCatching { repository.getHomeFeed(forceRefresh = false) }
+            }
+        }
+        networkPolicy?.let { policy ->
+            viewModelScope.launch {
+                policy.transitions.collect { transition ->
+                    if (transition.snapshot.isOnline && (transition.cameOnline || transition.routeChanged)) {
+                        val cur = baseState.value
+                        if (cur.errorMessage != null || cur.items.isEmpty()) {
+                            load(forceRefresh = true)
+                        }
+                    }
+                }
             }
         }
         load(forceRefresh = false)

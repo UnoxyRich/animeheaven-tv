@@ -8,6 +8,7 @@ import java.io.ByteArrayOutputStream
 import java.io.DataOutputStream
 import java.lang.reflect.Proxy
 import me.animeheaven.tv.data.model.PreloadMode
+import me.animeheaven.tv.data.model.VideoCacheLimit
 import me.animeheaven.tv.data.network.resolvePreloadMode
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -216,12 +217,84 @@ class ZeroBufferCacheTest {
     }
 
     @Test
-    fun `videoCacheManager scales tiered disk budget up to 2 GB and respects quarter cap`() {
+    fun `videoCacheManager scales tiered disk budget 2-4 GB, avoids self-shrinking, and preserves 1 GB TV floor`() {
         val gb = 1024L * 1024L * 1024L
-        assertEquals(512L * 1024L * 1024L, VideoCacheManager.calculateVideoCacheMaxBytes(2L * gb))
-        assertEquals(1L * gb, VideoCacheManager.calculateVideoCacheMaxBytes(6L * gb))
-        assertEquals(2L * gb, VideoCacheManager.calculateVideoCacheMaxBytes(16L * gb))
-        assertEquals(256L * 1024L * 1024L, VideoCacheManager.calculateVideoCacheMaxBytes(1L * gb))
+        val mb = 1024L * 1024L
+
+        // AUTO tiers with 1.0 GB TV headroom floor
+        assertEquals(4L * gb, VideoCacheManager.calculateVideoCacheMaxBytes(usableSpaceBytes = 24L * gb))
+        assertEquals(3L * gb, VideoCacheManager.calculateVideoCacheMaxBytes(usableSpaceBytes = 10L * gb))
+        assertEquals(2L * gb, VideoCacheManager.calculateVideoCacheMaxBytes(usableSpaceBytes = 6L * gb))
+        // 2 GB free -> 45% auto ratio cap = ~921 MB (leaving >1 GB headroom)
+        assertEquals((2L * gb * 45L) / 100L, VideoCacheManager.calculateVideoCacheMaxBytes(usableSpaceBytes = 2L * gb))
+
+        // Self-shrinking regression: 10 GB free -> 3 GB cap; after cache fills 3 GB (usable=7 GB, existing=3 GB), cap stays 3 GB!
+        assertEquals(
+            3L * gb,
+            VideoCacheManager.calculateVideoCacheMaxBytes(
+                usableSpaceBytes = 7L * gb,
+                existingCacheBytes = 3L * gb,
+                limit = VideoCacheLimit.AUTO
+            )
+        )
+
+        // Explicit 2 / 4 / 8 GB limits with TV 1.0 GB OS headroom clamping
+        assertEquals(
+            2L * gb,
+            VideoCacheManager.calculateVideoCacheMaxBytes(usableSpaceBytes = 12L * gb, limit = VideoCacheLimit.GB_2)
+        )
+        assertEquals(
+            8L * gb,
+            VideoCacheManager.calculateVideoCacheMaxBytes(usableSpaceBytes = 12L * gb, limit = VideoCacheLimit.GB_8)
+        )
+        // Explicit 8 GB on a tight 5 GB TV stick -> clamped safely to 4 GB (leaves 1.0 GB OS headroom)
+        assertEquals(
+            4L * gb,
+            VideoCacheManager.calculateVideoCacheMaxBytes(usableSpaceBytes = 5L * gb, limit = VideoCacheLimit.GB_8)
+        )
+
+        // Tight disk below 1.0 GB headroom -> safe degraded floor
+        assertEquals(
+            400L * mb,
+            VideoCacheManager.calculateVideoCacheMaxBytes(usableSpaceBytes = 800L * mb)
+        )
+        assertEquals(
+            128L * mb,
+            VideoCacheManager.calculateVideoCacheMaxBytes(usableSpaceBytes = 100L * mb)
+        )
+    }
+
+    @Test
+    fun `pinnedPriorityCacheEvictor supports live updateMaxBytes and evicts past 4096 spans`() {
+        val kb = 1024L
+        val spanSize = 256L * kb
+        val evictor = PinnedPriorityCacheEvictor(maxBytes = 2_000L * 1024L * kb, protectedRatio = 0.50)
+        var removedCount = 0
+        lateinit var fakeCache: Cache
+        fakeCache = Proxy.newProxyInstance(
+            Cache::class.java.classLoader,
+            arrayOf(Cache::class.java)
+        ) { _, method, args ->
+            if (method.name == "removeSpan" && args != null && args.isNotEmpty()) {
+                removedCount++
+                evictor.onSpanRemoved(fakeCache, args[0] as CacheSpan)
+            }
+            null
+        } as Cache
+
+        // Insert 5,000 spans (past the legacy 4,096 hard cap!)
+        for (i in 0 until 5_000) {
+            val key = "ep:bulk_${i / 50}:1000"
+            evictor.onSpanAdded(fakeCache, CacheSpan(key, (i % 50) * spanSize, spanSize, i.toLong() + 1L, null))
+        }
+        assertEquals(5_000L * spanSize, evictor.totalTrackedBytes)
+
+        // Dynamically shrink cap from ~2 GB down to 10 MB -> must evict > 4,900 spans cleanly in one call!
+        val newCap = 10L * 1024L * kb
+        evictor.updateMaxBytes(fakeCache, newCap)
+        assertEquals(newCap, evictor.maxBytesLimit)
+        assertTrue("Expected > 4900 evictions, got $removedCount", removedCount > 4_900)
+        assertTrue(evictor.totalTrackedBytes <= newCap)
     }
 
     @Test

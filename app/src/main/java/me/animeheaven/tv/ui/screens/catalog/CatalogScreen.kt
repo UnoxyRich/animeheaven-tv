@@ -89,9 +89,15 @@ fun CatalogScreen(
         when {
             state.isLoading && state.items.isEmpty() -> AhLoadingBox()
             state.errorMessage != null && state.items.isEmpty() -> {
+                val retryFocusRequester = remember { FocusRequester() }
+                LaunchedEffect(state.errorMessage) {
+                    delay(60L)
+                    runCatching { retryFocusRequester.requestFocus() }
+                }
                 AhErrorBox(
                     errorMessage = state.errorMessage ?: "Failed to load",
-                    onRetry = { viewModel.load(true) }
+                    onRetry = { viewModel.load(true) },
+                    retryModifier = Modifier.focusRequester(retryFocusRequester)
                 )
             }
             else -> {

@@ -17,6 +17,7 @@ import me.animeheaven.tv.data.local.WatchProgressEntity
 import me.animeheaven.tv.data.model.AnimeDetail
 import me.animeheaven.tv.data.model.ArtworkLookupRequest
 import me.animeheaven.tv.data.network.AnimeArtworkResolver
+import me.animeheaven.tv.data.network.NetworkPolicy
 import me.animeheaven.tv.data.model.EpisodeItem
 import me.animeheaven.tv.data.repository.AnimeHeavenRepository
 import me.animeheaven.tv.data.repository.CachedResource
@@ -53,7 +54,8 @@ class DetailViewModel(
     private val repository: AnimeHeavenRepository,
     val animeId: String,
     private val preloader: AnimePreloader? = null,
-    private val artworkResolver: AnimeArtworkResolver? = null
+    private val artworkResolver: AnimeArtworkResolver? = null,
+    private val networkPolicy: NetworkPolicy? = null
 ) : ViewModel() {
 
     private val baseState = MutableStateFlow(DetailBaseState())
@@ -102,6 +104,18 @@ class DetailViewModel(
     private var loadJob: Job? = null
 
     init {
+        networkPolicy?.let { policy ->
+            viewModelScope.launch {
+                policy.transitions.collect { transition ->
+                    if (transition.snapshot.isOnline && (transition.cameOnline || transition.routeChanged)) {
+                        val cur = baseState.value
+                        if (cur.errorMessage != null || cur.detail == null) {
+                            load(forceRefresh = true)
+                        }
+                    }
+                }
+            }
+        }
         load(forceRefresh = false)
     }
 
