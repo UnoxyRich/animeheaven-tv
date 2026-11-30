@@ -11,6 +11,7 @@ import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.ClippingMediaSource
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
+import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import org.junit.Assert.assertEquals
@@ -60,6 +61,7 @@ class LivePlaybackTest {
         assertTrue("Emulator did not create a video surface", surface.holder.surface.isValid)
 
         lateinit var player: ExoPlayer
+        val lastVideoFrameUs = AtomicLong(-1L)
         instrumentation.runOnMainSync {
             val item = MediaItem.Builder()
                 .setMediaId(stream.episodeKey)
@@ -71,6 +73,9 @@ class LivePlaybackTest {
                 .setLoadControl(cache.buildFastLoadControl())
                 .build()
             player.setVideoSurfaceView(surface)
+            player.setVideoFrameMetadataListener { presentationTimeUs, _, _, _ ->
+                lastVideoFrameUs.updateAndGet { previous -> maxOf(previous, presentationTimeUs) }
+            }
             // ProgressiveMediaSource.Factory does not apply MediaItem clipping metadata.
             // Wrap the actual source so the renderer cannot play beyond 60 seconds.
             val source = cache.buildProgressiveMediaSourceFactory().createMediaSource(item)
@@ -115,12 +120,16 @@ class LivePlaybackTest {
                 }
                 if (!ended && failure == null) Thread.sleep(250L)
             }
-            println("Live playback: ended=$ended positionMs=$maximumPositionMs speed=$speed renderedFrames=$renderedFrames failure=$failure")
+            println("Live playback: ended=$ended positionMs=$maximumPositionMs speed=$speed renderedFrames=$renderedFrames lastVideoFrameUs=${lastVideoFrameUs.get()} failure=$failure")
             assertTrue("Live playback failed: $failure", failure == null)
             assertTrue("Live playback did not finish the 60-second clip", ended)
             assertTrue("Playback did not reach the end of the first minute: $maximumPositionMs", maximumPositionMs >= 58_000L)
-            assertTrue("Playback exceeded the first minute: $maximumPositionMs", maximumPositionMs <= 60_000L)
+            // The clock may advance slightly past the timeline endpoint before the ended
+            // callback; verify the actual video presentation timestamps instead.
+            assertTrue("Playback clock exceeded the clip: $maximumPositionMs", maximumPositionMs <= 61_000L)
             assertTrue("Video decoder did not render any frames", renderedFrames > 0)
+            assertTrue("Video frames did not reach the last two seconds", lastVideoFrameUs.get() >= 58_000_000L)
+            assertTrue("Video frame exceeded the first minute: ${lastVideoFrameUs.get()}", lastVideoFrameUs.get() < 60_000_000L)
             assertEquals(2f, speed, 0.01f)
         } finally {
             instrumentation.runOnMainSync {
