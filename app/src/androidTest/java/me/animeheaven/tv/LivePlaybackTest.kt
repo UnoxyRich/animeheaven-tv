@@ -8,6 +8,7 @@ import androidx.media3.common.MediaItem
 import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.source.ClippingMediaSource
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import kotlinx.coroutines.runBlocking
@@ -64,22 +65,37 @@ class LivePlaybackTest {
                 .setMediaId(stream.episodeKey)
                 .setUri(url)
                 .setCustomCacheKey(cache.resolveCacheKey(stream.episodeKey, url))
-                .setClippingConfiguration(
-                    MediaItem.ClippingConfiguration.Builder().setEndPositionMs(60_000L).build()
-                )
                 .build()
             player = ExoPlayer.Builder(composeRule.activity)
                 .setMediaSourceFactory(cache.buildProgressiveMediaSourceFactory())
                 .setLoadControl(cache.buildFastLoadControl())
                 .build()
             player.setVideoSurfaceView(surface)
-            player.setMediaItem(item)
+            // ProgressiveMediaSource.Factory does not apply MediaItem clipping metadata.
+            // Wrap the actual source so the renderer cannot play beyond 60 seconds.
+            val source = cache.buildProgressiveMediaSourceFactory().createMediaSource(item)
+            player.setMediaSource(ClippingMediaSource(source, 0L, 60_000_000L))
             player.setPlaybackSpeed(2f)
             player.prepare()
-            player.play()
         }
 
         try {
+            val readyDeadline = SystemClock.elapsedRealtime() + 90_000L
+            var ready = false
+            var clipDurationMs = 0L
+            var prepareFailure: String? = null
+            while (!ready && prepareFailure == null && SystemClock.elapsedRealtime() < readyDeadline) {
+                instrumentation.runOnMainSync {
+                    ready = player.playbackState == Player.STATE_READY
+                    clipDurationMs = player.duration
+                    prepareFailure = player.playerError?.let { "${it.errorCodeName}: ${it.message}" }
+                }
+                if (!ready && prepareFailure == null) Thread.sleep(100L)
+            }
+            assertTrue("Could not prepare live clip: $prepareFailure", ready)
+            // Refuse to start playback unless the source really is clipped to one minute.
+            assertEquals("Live source must be clipped before playback starts", 60_000L, clipDurationMs)
+            instrumentation.runOnMainSync { player.play() }
             val deadline = SystemClock.elapsedRealtime() + 150_000L
             var maximumPositionMs = 0L
             var renderedFrames = 0
@@ -103,6 +119,7 @@ class LivePlaybackTest {
             assertTrue("Live playback failed: $failure", failure == null)
             assertTrue("Live playback did not finish the 60-second clip", ended)
             assertTrue("Playback did not reach the end of the first minute: $maximumPositionMs", maximumPositionMs >= 58_000L)
+            assertTrue("Playback exceeded the first minute: $maximumPositionMs", maximumPositionMs <= 60_000L)
             assertTrue("Video decoder did not render any frames", renderedFrames > 0)
             assertEquals(2f, speed, 0.01f)
         } finally {
