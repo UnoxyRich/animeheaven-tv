@@ -320,13 +320,20 @@ class NetworkResilienceTest {
         assertEquals(32L * mb, policy.activeStreamingPinAheadBytes(lowRamDevice = false))
         assertEquals(2, policy.activeStreamingWorkers(distinctHosts = 3))
         assertEquals(0L, policy.nextEpisodeEscalatedBytes())
+        assertFalse(policy.shouldPreloadVideo())
+        assertEquals(0L, policy.continueVideoBytes(0))
+        assertEquals(0L, policy.backgroundContinuousBufferBytes())
 
-        // Enable cellular override -> restores full-episode 512 MB window & Watch Next
+        // Enable cellular override -> restores full-episode 512 MB window & Watch Next & startup budgets
         allowCellular = true
         assertEquals(512L * mb, policy.activeStreamingAheadWindowBytes(lowRamDevice = false))
         assertEquals(128L * mb, policy.activeStreamingPinAheadBytes(lowRamDevice = false))
         assertEquals(4, policy.activeStreamingWorkers(distinctHosts = 2))
         assertEquals(64L * mb, policy.nextEpisodeEscalatedBytes())
+        assertTrue(policy.shouldPreloadVideo())
+        assertEquals(8L * mb, policy.continueVideoBytes(0))
+        assertEquals(128L * mb, policy.backgroundContinuousBufferBytes())
+        assertTrue(policy.awaitInitialPath(timeoutMs = 100L).isOnline)
     }
 
     @Test

@@ -190,6 +190,12 @@ class NetworkPolicy internal constructor(
 
     private val _handoffFlow = MutableStateFlow(false)
 
+    private val _initialPathReady = MutableStateFlow(
+        connectivityManager == null ||
+            initialSnapshotOverride != null ||
+            initialSnapshot.networkHandle != 0L
+    )
+
     private val _transitions = MutableSharedFlow<NetworkTransition>(extraBufferCapacity = 16)
     val transitions: SharedFlow<NetworkTransition> = _transitions.asSharedFlow()
 
@@ -425,6 +431,7 @@ class NetworkPolicy internal constructor(
                 generation = newGen
             )
             _snapshotFlow.value = nextSnap
+            _initialPathReady.value = true
             if (cameOnline || (routeChanged && isOnline)) {
                 _onlineRecoveryTick.value = _onlineRecoveryTick.value + 1
             }
@@ -471,6 +478,7 @@ class NetworkPolicy internal constructor(
 
     internal fun handleNetworkLost(lostNetworkHandle: Long) {
         synchronized(stateLock) {
+            _initialPathReady.value = true
             if (activeNetworkHandle != 0L && activeNetworkHandle != lostNetworkHandle) return
             isTransitioning = true
             _handoffFlow.value = true
@@ -516,6 +524,14 @@ class NetworkPolicy internal constructor(
         }
     }
 
+    suspend fun awaitInitialPath(timeoutMs: Long = 1_500L): NetworkSnapshot {
+        if (_initialPathReady.value || timeoutMs <= 0L) return _snapshotFlow.value
+        withTimeoutOrNull(timeoutMs) {
+            _initialPathReady.first { it }
+        }
+        return _snapshotFlow.value
+    }
+
     suspend fun awaitOnline(timeoutMs: Long): Boolean {
         if (_snapshotFlow.value.isOnline && !isTransitioning) return true
         if (timeoutMs <= 0L) return _snapshotFlow.value.isOnline && !isTransitioning
@@ -554,7 +570,7 @@ class NetworkPolicy internal constructor(
     fun allowLargeCellularBuffer(): Boolean = allowLargeCellularProvider()
 
     fun effectivePreloadMode(): PreloadMode =
-        resolvePreloadMode(configuredPreloadModeProvider(), isMeteredNetwork())
+        resolvePreloadMode(configuredPreloadModeProvider(), isMeteredNetwork() && !allowLargeCellularProvider())
 
     private fun effectiveWatchNextPreloadMode(): PreloadMode {
         val configured = configuredPreloadModeProvider()
@@ -696,6 +712,24 @@ class NetworkPolicy internal constructor(
         PreloadMode.AGGRESSIVE -> 64L * 1024L * 1024L
         PreloadMode.BALANCED -> 24L * 1024L * 1024L
         PreloadMode.DATA_SAVER -> 0L
+    }
+
+    fun backgroundContinuousBufferBytes(): Long {
+        if (!shouldPreloadVideo()) return 0L
+        return when (effectivePreloadMode()) {
+            PreloadMode.AGGRESSIVE -> 128L * 1024L * 1024L
+            PreloadMode.BALANCED -> 32L * 1024L * 1024L
+            PreloadMode.DATA_SAVER -> 0L
+        }
+    }
+
+    fun backgroundWatchNextContinuousBufferBytes(): Long {
+        if (!shouldPreloadWatchNext()) return 0L
+        return when (effectiveWatchNextPreloadMode()) {
+            PreloadMode.AGGRESSIVE -> 64L * 1024L * 1024L
+            PreloadMode.BALANCED -> 24L * 1024L * 1024L
+            PreloadMode.DATA_SAVER -> 0L
+        }
     }
 
     companion object {

@@ -221,10 +221,17 @@ class AppContainer(context: Context) {
             }
 
             videoWarmup.join()
+            networkPolicy.awaitInitialPath(timeoutMs = 1_500L)
             runCatching { repository.warmUpFromDisk() }.onSuccess { (diskFeed, continueItems) ->
-                val activeFeed = diskFeed ?: runCatching { repository.getHomeFeed(forceRefresh = false) }.getOrNull()
-                if (activeFeed != null) {
-                    preloader.preloadHomeEcosystem(activeFeed, continueItems)
+                if (diskFeed != null) {
+                    preloader.preloadHomeEcosystem(diskFeed, continueItems)
+                }
+                val freshFeed = runCatching { repository.getHomeFeed(forceRefresh = false) }.getOrNull()
+                if (freshFeed != null) {
+                    val latestContinue = runCatching { repository.warmUpFromDisk().second }
+                        .getOrDefault(continueItems)
+                        .ifEmpty { continueItems }
+                    preloader.preloadHomeEcosystem(freshFeed, latestContinue)
                 }
             }
 

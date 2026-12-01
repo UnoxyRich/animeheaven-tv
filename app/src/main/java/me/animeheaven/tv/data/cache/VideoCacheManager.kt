@@ -736,6 +736,120 @@ class VideoCacheManager(
         return mirrorHealthTracker.rankMirrors(matching)
     }
 
+    data class CachedTargetWindow(
+        val cacheKey: String,
+        val cachedBytes: Long,
+        val windowBytes: Long,
+        val hasPlayableHead: Boolean
+    )
+
+    fun cachedBytesInTargetWindow(
+        episodeKey: String?,
+        fallbackUrl: String,
+        targetBytes: Long,
+        resumePositionMs: Long = 0L,
+        estimatedDurationMs: Long = 0L
+    ): CachedTargetWindow? {
+        val knownLen = resolveKnownContentLength(episodeKey, fallbackUrl)
+        if (knownLen < MirrorHealthTracker.MIN_VALID_VIDEO_BYTES || targetBytes <= 0L) return null
+        val cacheKey = buildEpisodeCacheKey(episodeKey, knownLen, fallbackUrl)
+        val idx = getVideoIndex(episodeKey)
+        val effectiveDur = when {
+            idx != null && idx.durationMs > 0L -> idx.durationMs
+            estimatedDurationMs > 0L -> estimatedDurationMs
+            else -> 0L
+        }
+        val targetStart = if (resumePositionMs > 10_000L && effectiveDur > 0L) {
+            StreamingChunkBooster.alignChunkStart(
+                StreamingChunkBooster.resolveByteOffset(idx, resumePositionMs, effectiveDur, knownLen)
+            )
+        } else {
+            0L
+        }
+        val windowLen = minOf(targetBytes, (knownLen - targetStart).coerceAtLeast(0L))
+        if (windowLen <= 0L) return null
+        val cached = runCatching {
+            simpleCache.getCachedBytes(cacheKey, targetStart, windowLen)
+        }.getOrDefault(0L)
+        val playable = hasPlayableHotWindow(episodeKey, cacheKey, resumePositionMs, effectiveDur)
+        return CachedTargetWindow(
+            cacheKey = cacheKey,
+            cachedBytes = cached,
+            windowBytes = windowLen,
+            hasPlayableHead = playable
+        )
+    }
+
+    fun ensureHotWindowPinned(
+        episodeKey: String?,
+        cacheKey: String,
+        resumePositionMs: Long = 0L,
+        estimatedDurationMs: Long = 0L,
+        targetBytes: Long = DEFAULT_PRELOAD_BYTES
+    ) {
+        val knownLen = resolveKnownContentLength(episodeKey)
+        if (knownLen < MirrorHealthTracker.MIN_VALID_VIDEO_BYTES) return
+        val idx = getVideoIndex(episodeKey)
+        val effectiveDur = when {
+            idx != null && idx.durationMs > 0L -> idx.durationMs
+            estimatedDurationMs > 0L -> estimatedDurationMs
+            else -> 0L
+        }
+        cacheEvictor.markHotWindow(cacheKey, 0L, minOf(StreamingChunkBooster.CHUNK_SIZE_BYTES, knownLen))
+        if (idx != null && idx.moovOffset >= 0L && idx.moovSize > 0L) {
+            val firstMoov = StreamingChunkBooster.alignChunkStart(idx.moovOffset)
+            val moovEnd = minOf(knownLen, idx.moovOffset + idx.moovSize)
+            cacheEvictor.markHotWindow(cacheKey, firstMoov, moovEnd)
+        }
+        val targetStart = if (resumePositionMs > 10_000L && effectiveDur > 0L) {
+            StreamingChunkBooster.alignChunkStart(
+                StreamingChunkBooster.resolveByteOffset(idx, resumePositionMs, effectiveDur, knownLen)
+            )
+        } else {
+            0L
+        }
+        cacheEvictor.markHotWindow(cacheKey, targetStart, minOf(knownLen, targetStart + targetBytes))
+    }
+
+    suspend fun boostSequentialWindow(
+        episodeKey: String,
+        allSources: List<String>,
+        maxBytes: Long,
+        resumePositionMs: Long = 0L,
+        estimatedDurationMs: Long = 0L,
+        pinTierA: Boolean = true,
+        shouldYield: suspend () -> Boolean = { false }
+    ): Long {
+        if (episodeKey.isBlank() || allSources.isEmpty() || maxBytes <= 0L) return 0L
+        if (isBoosterActiveFor(episodeKey)) return 0L
+        val ranked = mirrorHealthTracker.rankMirrors(allSources)
+        val primaryUrl = ranked.firstOrNull() ?: return 0L
+        if (probeMetaByUrl[primaryUrl] == null) {
+            probeMirrorsForPlayback(ranked, maxWaitMs = 900L)
+        }
+        val meta = probeMetaByUrl[primaryUrl]
+        val knownLen = meta?.contentLength?.takeIf { it >= MirrorHealthTracker.MIN_VALID_VIDEO_BYTES }
+            ?: resolveKnownContentLength(episodeKey, primaryUrl)
+        if (knownLen < MirrorHealthTracker.MIN_VALID_VIDEO_BYTES) return 0L
+        val verifiedMirrors = getVerifiedRangeMirrors(primaryUrl, ranked, knownLen)
+        if (verifiedMirrors.isEmpty()) return 0L
+        diskLengthByEpisode[episodeKey] = knownLen
+        val cacheKey = buildEpisodeCacheKey(episodeKey, knownLen, primaryUrl)
+        applyContentLengthMetadata(cacheKey, knownLen)
+        val idx = getVideoIndex(episodeKey)
+        return chunkBooster.boostSequentialWindow(
+            cacheKey = cacheKey,
+            mirrors = verifiedMirrors,
+            totalLength = knownLen,
+            maxBytes = maxBytes,
+            resumePositionMs = resumePositionMs,
+            estimatedDurationMs = estimatedDurationMs,
+            videoIndex = idx,
+            pinTierA = pinTierA,
+            shouldYield = { isBoosterActiveFor(episodeKey) || shouldYield() }
+        )
+    }
+
     fun preloadVideoHead(
         url: String,
         bytesToCache: Long = DEFAULT_PRELOAD_BYTES,
@@ -743,7 +857,8 @@ class VideoCacheManager(
         resumePositionMs: Long = 0L,
         estimatedDurationMs: Long = 0L,
         opEndMs: Long = 0L,
-        episodeKey: String? = null
+        episodeKey: String? = null,
+        pinTierA: Boolean = true
     ): Job? {
         if (url.isBlank()) return null
         val jobKey = episodeKey?.takeIf { it.isNotBlank() } ?: url
@@ -759,7 +874,8 @@ class VideoCacheManager(
                     estimatedDurationMs = estimatedDurationMs,
                     opEndMs = opEndMs,
                     episodeKey = episodeKey,
-                    jobKey = jobKey
+                    jobKey = jobKey,
+                    pinTierA = pinTierA
                 )
             } finally {
                 activePreloadJobs.remove(jobKey)
@@ -780,7 +896,8 @@ class VideoCacheManager(
         resumePositionMs: Long = 0L,
         estimatedDurationMs: Long = 0L,
         opEndMs: Long = 0L,
-        episodeKey: String? = null
+        episodeKey: String? = null,
+        pinTierA: Boolean = true
     ): String? {
         if (url.isBlank()) return null
         val jobKey = episodeKey?.takeIf { it.isNotBlank() } ?: url
@@ -792,7 +909,8 @@ class VideoCacheManager(
             resumePositionMs = resumePositionMs,
             estimatedDurationMs = estimatedDurationMs,
             opEndMs = opEndMs,
-            episodeKey = episodeKey
+            episodeKey = episodeKey,
+            pinTierA = pinTierA
         )
         job?.join()
         val cacheKey = resolveCacheKey(episodeKey, url)
@@ -811,7 +929,8 @@ class VideoCacheManager(
         estimatedDurationMs: Long,
         opEndMs: Long,
         episodeKey: String?,
-        jobKey: String
+        jobKey: String,
+        pinTierA: Boolean = true
     ) {
         try {
             if (allSources.size > 1 && probeMetaByUrl[url] == null) {
@@ -840,7 +959,8 @@ class VideoCacheManager(
                     estimatedDurationMs = estimatedDurationMs,
                     opEndMs = opEndMs,
                     episodeKey = episodeKey,
-                    existingIndex = existingIdx
+                    existingIndex = existingIdx,
+                    pinTierA = pinTierA
                 )
                 if (parsed == null && existingIdx == null && !episodeKey.isNullOrBlank()) {
                     // Still persist contentLength so cold starts resolve cacheKey in 0 ms!
